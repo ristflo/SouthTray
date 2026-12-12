@@ -1,0 +1,14 @@
+# SouthTray-admin.exe. Used by Build-SouthTrayPortable.ps1, from this folder:  csc /noconfig @SouthTray-admin.rsp /out:<file>
+/nologo
+/target:winexe
+/platform:anycpu
+/optimize+
+/warn:4
+/warnaserror+
+/win32manifest:SouthTray-admin.manifest
+/win32icon:SouthTray.ico
+/r:System.dll
+/r:System.ServiceProcess.dll
+/r:System.Xml.dll
+Shared.cs
+SouthTrayAdmin.cs

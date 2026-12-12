@@ -1,0 +1,21 @@
+# SouthTray.exe. Used by Build-SouthTrayPortable.ps1, from this folder:  csc /noconfig @SouthTray.rsp /out:<file>
+# AnyCPU, compiled against .NET Framework 4 (declares 4.8): runs on every Windows 10 and 11, x64 and ARM64, as a 64-bit process
+/nologo
+/target:winexe
+/platform:anycpu
+/optimize+
+/warn:4
+/warnaserror+
+/win32manifest:SouthTray.manifest
+/win32icon:SouthTray.ico
+/r:System.dll
+/r:System.Core.dll
+/r:System.Drawing.dll
+/r:System.Windows.Forms.dll
+/r:System.ServiceProcess.dll
+/r:System.Xml.dll
+/r:System.Security.dll
+/r:System.Management.dll
+Shared.cs
+SouthTray.cs
+Analysis.cs

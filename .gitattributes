@@ -1,0 +1,8 @@
+# Store every file byte for byte. The scripts rely on their exact encoding and line endings
+# (generated scripts: UTF-8 with BOM and CRLF; the batch file: CRLF; hand-written scripts: LF).
+* -text
+
+# Binary assets, explicitly (no line-ending or diff handling)
+*.ico binary
+*.cer binary
+*.png binary

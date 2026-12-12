@@ -1,0 +1,4 @@
+# SouthTray: the networks every new list (bypass-networks.txt) starts with (part of the release, in its signed catalog).
+# SouthTray copies these entries into an account's bypass-networks.txt when it creates that file, and never reads this
+# file again for that account: removing or unticking an entry in the window is not undone.
+# One line per entry:   on | name | networks | DNS domains   (see the comments in bypass-networks.txt)

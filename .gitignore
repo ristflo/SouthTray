@@ -1,0 +1,26 @@
+# Installer log of versions up to 1.5 (Install-SouthTrayDev.ps1 now shows the set-up log in Program Files)
+logs/
+
+# Build output of Build-SouthTrayPortable.ps1
+dist/
+
+# The developer copy of Start-SouthTrayDev.ps1, with its settings, log and OpenVPN files
+run/
+
+# A portable copy started from the project folder, or SouthTray's files copied here: settings (encrypted credentials,
+# Meshnet device names), logs, OpenVPN session files, analysis reports and diagnostics
+settings.txt
+settings.txt.new
+bypass-networks.txt
+bypass-networks.txt.new
+SouthTray.log*
+openvpn/
+nordvpn-load-*.txt
+southtray-dump*.txt
+install-record.txt
+
+# Private signing material: only the public SouthTray-codesign.cer belongs in git
+*.pfx
+*.p12
+*.pvk
+*.key
