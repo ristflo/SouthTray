@@ -1166,9 +1166,9 @@ namespace SouthTray
             "#                go through the tunnel, the rest goes out directly (none: off)",
             "#   name         as shown in the window (no \"|\"), unique",
             "#   networks     IPv4 addresses or networks, a.b.c.d or a.b.c.d/n (/2 to /32), separated by commas",
-            "#   DNS domains  optional: names under these domains are answered by the DNS servers of the network you are on,",
-            "#                if those servers lie in the networks of the line (reverse lookups of /8, /16 and /24 networks too);",
-            "#                only with \"Everything ... except\": otherwise all names are answered by the network you are on",
+            "#   DNS domains  optional, kept but without effect: names under the DNS domain of the network you are on are",
+            "#                answered by its DNS servers anyway; all other names by NordVPN's DNS (with \"Everything, except\")",
+            "# Private networks (10.x, 172.16-31.x, 192.168.x) go out directly with \"Everything, except\", ticked or not.",
             "# SouthTray rewrites this file when you tick, add or remove an entry in its window; it reads hand edits when its",
             "# window opens. Lines it does not understand are kept as comments starting with \"# not understood:\".",
             "# Example:   on | Campus | 10.0.0.0/8 | campus.example.org" };
@@ -1496,6 +1496,10 @@ namespace SouthTray
             StringBuilder b = new StringBuilder();
             b.Append("# written by SouthTray for ").Append(s.Host).Append(" (").Append(tcp ? "TCP" : "UDP").Append(") - rewritten at every connection\n");
             b.Append("client\ndev tun\ndisable-dco\nproto ").Append(tcp ? "tcp-client" : "udp").Append('\n');
+            // The adapter's address and DNS through OpenVPN's Interactive Service instead of the TAP driver's DHCP: only then
+            // does openvpn give the "dns" lines to the service, which turns them into NRPT rules (in DHCP mode it only sets
+            // the adapter's DNS servers, and Windows goes on asking those of the other adapters too).
+            b.Append("ip-win32 netsh\n");
             foreach (string r in remotes) b.Append("remote ").Append(r).Append('\n');
             b.Append("remote-random\nnobind\nresolv-retry 20\nserver-poll-timeout 10\n");
             b.Append("tun-mtu 1500\nmssfix 1450\npersist-key\nping 10\nping-restart 60\nreneg-sec 0\n");
@@ -1517,8 +1521,8 @@ namespace SouthTray
 
         // What goes into the tunnel and what does not. One block in the config, marked by "# bypass: <key>", so that it can be
         // replaced while openvpn runs (see RewriteBypass). Two ways (Settings.OnlyListed):
-        //  - everything except the ticked networks: routes past the tunnel for them, and for entries with DNS domains the DNS
-        //    servers of the network one is on for those names
+        //  - everything except the ticked networks: routes past the tunnel for them and for private networks; all names by
+        //    NordVPN's DNS, except those under the DNS domains of the networks the PC is on
         //  - only the ticked networks: the routes and the DNS that NordVPN's server sends are refused (OnlyLines)
         // The key: the networks and domains, sorted - the same routes give the same key, whatever the entries are called;
         // it starts with "only" for the second way.
@@ -1617,6 +1621,16 @@ namespace SouthTray
             catch { }
             return best;
         }
+        // the private networks that go out directly with "everything except", ticked or not (see BypassLines)
+        static readonly string[] PrivateDirect = { "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16" };
+        // a network (a.b.c.d/n) that lies wholly in one of those: with "everything except", it never goes into the tunnel
+        public static bool AlwaysDirect(string network)
+        {
+            int prefix; string[] p = network.Split('/');
+            if (p.Length != 2 || !int.TryParse(p[1], out prefix)) return false;
+            foreach (string d in PrivateDirect) if (prefix >= int.Parse(d.Split('/')[1]) && Inside(p[0], d)) return true;
+            return false;
+        }
         // a network of which NordVPN's servers know nothing: private addresses, carrier NAT and Meshnet, this PC, link-local
         public static bool IsPrivate(string network)
         {
@@ -1640,32 +1654,23 @@ namespace SouthTray
                     int slash = n.IndexOf('/');
                     b.Append("route ").Append(n.Substring(0, slash)).Append(' ').Append(MaskOf(int.Parse(n.Substring(slash + 1)))).Append(" net_gateway\n");
                 }
-            // An entry with DNS domains: its names (and reverse lookups of its whole-octet networks) are answered by the DNS
-            // servers of the network one is on that lie in its networks (NRPT rules), all other names by NordVPN's DNS.
-            // Entries with the same servers share one rule.
-            List<string> local = null, servers = new List<string>(); List<List<string>> zones = new List<List<string>>();
-            foreach (BypassEntry e in ticked)
+            // Private networks never go into the tunnel, ticked or not: NordVPN's servers cannot reach them, so inside it a
+            // campus network, a file server or the LAN would only stop answering. (The tunnel's own subnet has a narrower
+            // route and stays in the tunnel; Meshnet's 100.64.0.0/10 is NordLynx's.)
+            foreach (string n in PrivateDirect)
             {
-                if (e.Domains.Count == 0) continue;
-                if (local == null) local = LocalDns();
-                List<string> mine = local.FindAll(delegate(string ip) { return e.Networks.Exists(delegate(string n) { return Inside(ip, n); }); });
-                if (mine.Count == 0) continue;
-                string key = string.Join(" ", mine.ToArray());
-                int at = servers.IndexOf(key);
-                if (at < 0) { servers.Add(key); zones.Add(new List<string>()); at = servers.Count - 1; }
-                List<string> z = new List<string>(e.Domains);
-                foreach (string n in e.Networks) { string rev = ReverseZone(n); if (rev != null) z.Add(rev); }
-                foreach (string d in z) if (!zones[at].Contains(d)) zones[at].Add(d);
+                if (routed.Contains(n)) continue;
+                routed.Add(n);
+                int slash = n.IndexOf('/');
+                b.Append("route ").Append(n.Substring(0, slash)).Append(' ').Append(MaskOf(int.Parse(n.Substring(slash + 1)))).Append(" net_gateway\n");
             }
-            if (servers.Count > 0)
-            {
-                b.Append("dns server 0 address 103.86.96.100 103.86.99.100\n");
-                for (int i = 0; i < servers.Count && i < 100; i++)
-                {
-                    b.Append("dns server ").Append(i + 1).Append(" address ").Append(servers[i]).Append('\n');
-                    b.Append("dns server ").Append(i + 1).Append(" resolve-domains ").Append(string.Join(" ", zones[i].ToArray())).Append('\n');
-                }
-            }
+            // Names: NordVPN's DNS, through the tunnel. A DNS server without "resolve-domains" becomes a catch-all NRPT rule
+            // (OpenVPN's Interactive Service, see "ip-win32 netsh" in WriteConfig), so Windows asks no other adapter's DNS
+            // servers - those of the network one is on are private addresses outside the tunnel, and the network would see
+            // every name. The service adds an exception for the DNS domain of each connected adapter (a campus network's
+            // own domain, campus.example.org say), answered by that adapter's DNS servers, so that its internal names resolve.
+            // Only one DNS server group takes effect on Windows: the DNS domains of the entries cannot add rules of their own.
+            b.Append("dns server 0 address ").Append(string.Join(" ", TunnelTest)).Append('\n');
             return b.ToString();
         }
         // an IPv4 address lies in a.b.c.d/n
@@ -1678,17 +1683,6 @@ namespace SouthTray
             return (ToUint(a) & mask) == (ToUint(n) & mask);
         }
         static uint ToUint(IPAddress a) { byte[] b = a.GetAddressBytes(); return ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3]; }
-        // the reverse zone of a /8, /16 or /24 network (10.0.0.0/8: 10.in-addr.arpa); null for other sizes
-        static string ReverseZone(string network)
-        {
-            string[] p = network.Split('/');
-            int prefix = int.Parse(p[1]);
-            if (prefix != 8 && prefix != 16 && prefix != 24) return null;
-            string[] o = p[0].Split('.');
-            List<string> r = new List<string>();
-            for (int i = prefix / 8 - 1; i >= 0; i--) r.Add(o[i]);
-            return string.Join(".", r.ToArray()) + ".in-addr.arpa";
-        }
         // the bypass the config of the running openvpn has ("" when unknown)
         public static string AppliedBypass()
         {
@@ -1729,7 +1723,7 @@ namespace SouthTray
             }
             return false;
         }
-        // replaces the bypass block of the config; openvpn reads it again at its next restart (SIGHUP)
+        // replaces the bypass block of the config; openvpn reads it at its next start (see Ops.ApplyOpenVpnBypass)
         public static void RewriteBypass(Settings cfg)
         {
             List<string> keep = new List<string>(), remotes = new List<string>();
@@ -2705,9 +2699,12 @@ namespace SouthTray
             Result = "Disconnected (OpenVPN)" + (ok ? "." : ", but no traffic passes.");
             Log.Write("openvpn disconnect: " + Result);
         }
-        // The bypass options changed while openvpn runs: rewrite them in its config and let openvpn restart in place (SIGHUP
-        // re-reads the config; the Interactive Service removes the old routes and DNS rules and sets the new ones). The same
-        // server, a few seconds without tunnel - traffic goes out directly meanwhile. Falls back to a full reconnect.
+        // The bypass options changed while openvpn runs: rewrite them in its config, end openvpn and start it again with it -
+        // the same server, about 10 s without tunnel; traffic goes out directly meanwhile. Not a restart in place (SIGHUP):
+        // with the address set through the Interactive Service (ip-win32 netsh), openvpn 2.7.10 then skips deleting the
+        // routes into the tunnel ("route gateway is not reachable"), and the old ones stay; and 2.7.9 hung in about half of
+        // those restarts while closing the TAP adapter. An ended openvpn's routes and DNS rules are removed by the service.
+        // Falls back to a full reconnect.
         public void ApplyOpenVpnBypass()
         {
             if (!OpenVpn.Running) { Result = "Saved: applies at the next OpenVPN connection."; return; }
@@ -2719,35 +2716,15 @@ namespace SouthTray
                 if (OpenVpn.AppliedBypass() == want) break;
                 Progress("Changing what goes through the tunnel ...");
                 OpenVpn.RewriteBypass(Cfg);
-                Mgmt m = OpenVpn.Session;
-                string problem = "";
-                if (m == null || !m.IsOpen) problem = "no connection to openvpn's management interface";
-                else
+                string problem;
+                try
                 {
-                    DateTime sent = DateTime.Now;
-                    m.Send("signal SIGHUP");
-                    // openvpn reports RECONNECTING at once - unless it hangs while closing the TAP adapter (seen in about
-                    // half of the restarts; the routes are already removed then). Then: end it, start it with the new config.
-                    DateTime first = sent.AddSeconds(6);
-                    while (DateTime.Now < first && OpenVpn.Running && m.StateTime <= sent) Thread.Sleep(200);
-                    if (OpenVpn.Running && m.StateTime <= sent)
-                    {
-                        Log.Write("openvpn hangs in its restart (closing the TAP adapter) - starting it again with the new config");
-                        string[] cred = OpenVpn.Credentials(Cfg);
-                        OpenVpn.Start(OpenVpn.CurrentConfig, cred[0], cred[1]);
-                        problem = WaitOpenVpn(30);
-                        if (problem.Length == 0) problem = OpenVpnTraffic("connected again");
-                    }
-                    else
-                    {
-                        m = OpenVpn.Session;
-                        DateTime end = sent.AddSeconds(30);
-                        while (DateTime.Now < end && OpenVpn.Running && m.ConnectedAt <= sent) Thread.Sleep(300);
-                        if (!OpenVpn.Running) problem = "openvpn ended: " + OpenVpn.LogTail(2);
-                        else if (m.ConnectedAt <= sent) problem = "not connected again within 30 s (state " + m.State + ")";
-                        else problem = OpenVpnTraffic("connected again");
-                    }
+                    string[] cred = OpenVpn.Credentials(Cfg);
+                    OpenVpn.Start(OpenVpn.CurrentConfig, cred[0], cred[1]);     // ends the running one first
+                    problem = WaitOpenVpn(30);
+                    if (problem.Length == 0) problem = OpenVpnTraffic("connected again");
                 }
+                catch (Exception ex) { problem = ex.Message; }
                 if (problem.Length > 0)
                 {
                     Log.Write("openvpn bypass change in place failed: " + problem + " - connecting anew");
@@ -2758,7 +2735,7 @@ namespace SouthTray
                 }
                 Log.Write("openvpn bypass now: " + want + " (tunnel restarted, same server)");
             }
-            Result = "Applied while connected (the tunnel was restarted in " + Math.Round(sw.Elapsed.TotalSeconds) + " s)." + (BypassText(Cfg).Length > 0 ? BypassText(Cfg) : " Everything goes through the tunnel.");
+            Result = "Applied while connected (the tunnel was restarted in " + Math.Round(sw.Elapsed.TotalSeconds) + " s)." + (BypassText(Cfg).Length > 0 ? BypassText(Cfg) : " Everything goes through the tunnel, except private networks.");
         }
 
         // the OpenVPN tunnel passes no traffic: end openvpn (that removes its routes), then connect once more
@@ -4369,12 +4346,15 @@ namespace SouthTray
             const string addTip = "A new entry for the list above: its name, and its addresses or networks -\n" +
                                   "IPv4 as a.b.c.d or a.b.c.d/n, separated by commas, for example\n" +
                                   "Office | 198.51.100.7, 203.0.113.0/24\n" +
-                                  "Domain names among them (campus.example.org) are answered by the DNS servers of the network\n" +
-                                  "you are on, if those lie in the entry's networks (only with \"Everything, except\").\n" +
+                                  "Domain names among them are kept in the list, but change nothing: with \"Everything, except\",\n" +
+                                  "names under the DNS domain of the network you are on are answered by its DNS servers anyway.\n" +
                                   "Add (or Enter) puts it into the list, ticked; the same name again changes that entry.\n" +
                                   "The list is the file bypass-networks.txt next to settings.txt.";
             otips.SetToolTip(tbName, addTip); otips.SetToolTip(tbNets, addTip); otips.SetToolTip(btnAdd, addTip);
-            otips.SetToolTip(rbExcept, "All traffic goes through the tunnel; only the ticked networks go out directly.\nWhile connected, a change restarts the tunnel (a few seconds).");
+            otips.SetToolTip(rbExcept, "All traffic goes through the tunnel; the ticked networks and private networks (10.x, 172.16-31.x,\n" +
+                                       "192.168.x - NordVPN cannot reach them) go out directly. Names are answered by NordVPN's DNS,\n" +
+                                       "those under the DNS domain of the network you are on by that network's DNS servers.\n" +
+                                       "While connected, a change restarts the tunnel (about 10 seconds).");
             otips.SetToolTip(rbOnly, "Only traffic to the ticked networks goes through the tunnel; everything else goes out directly,\nwith your own address, as without VPN. Names are looked up by the DNS servers of the network you are on.\nThe entries are IPv4: a site that also has an IPv6 address may be reached directly over IPv6.\nThis choice has its own ticks. While connected, a change restarts the tunnel (a few seconds).");
             otips.SetToolTip(btnRemove, "Lists the entries to choose which ones to remove; also opens bypass-networks.txt for editing.");
             otips.SetToolTip(rbOvpn, "Connects with the OpenVPN community client and NordVPN's service credentials, without the NordVPN app.\nLets you choose which networks go through the tunnel. Meshnet still works through the NordVPN app.");
@@ -4605,7 +4585,7 @@ namespace SouthTray
                 if (only) bypassTips.SetToolTip(c, e.Name + ": traffic to " + e.NetworksText + " goes through the tunnel." +
                     (e.Networks.Exists(OpenVpn.IsPrivate) ? "\nPrivate networks cannot be reached through NordVPN: while connected, they would not answer." : ""));
                 else bypassTips.SetToolTip(c, e.Name + ": traffic to " + e.NetworksText + " goes out directly, not through the tunnel." +
-                    (e.Domains.Count > 0 ? "\nNames under " + string.Join(", ", e.Domains.ToArray()) + " are answered by the DNS servers of the network\nyou are on, if those lie in these networks - all other names by NordVPN's DNS." : ""));
+                    (e.Networks.TrueForAll(OpenVpn.AlwaysDirect) ? "\nA private network: it goes out directly also when unticked (NordVPN cannot reach it)." : ""));
                 c.CheckedChanged += delegate
                 {
                     if (filling) return;

@@ -292,8 +292,22 @@ credentials** in that window deletes them.
 
 | Choice | Through the tunnel | Directly | Names (DNS) |
 | --- | --- | --- | --- |
-| **Everything, except the networks ticked here** (default) | all other traffic | the ticked networks | NordVPN's DNS; the entries' DNS domains by the current network's DNS servers |
+| **Everything, except the networks ticked here** (default) | all other traffic | the ticked networks, and always the private networks `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` | NordVPN's DNS, through the tunnel; names under the current network's own DNS domain by its DNS servers |
 | **Only the networks ticked here** | the ticked networks | all other traffic, with the PC's own address | the current network's DNS servers, outside the tunnel |
+
+**Everything, except** keeps two things out of the tunnel that would only break in it, and keeps the current
+network from seeing the names you look up:
+
+- **Private networks always go out directly**, ticked or not: NordVPN's servers cannot reach them, so a campus
+  network, a file server or the LAN would stop answering inside the tunnel. The tunnel's own subnet stays in it, and
+  Meshnet (`100.64.0.0/10`) stays on NordLynx.
+- **All names go to NordVPN's DNS** through an NRPT rule for every name (`.`), which OpenVPN's Interactive Service
+  sets: Windows then asks no other adapter's DNS servers. Without it, Windows also asks the DNS servers of the
+  network you are on - private addresses outside the tunnel - and that network sees every name. The service adds an
+  exception for each connected adapter's own DNS domain (at a campus, its domain), answered by that adapter's DNS
+  servers, so that internal names keep resolving. For this the config sets the adapter's address through the
+  service (`ip-win32 netsh`); in the TAP driver's DHCP mode, openvpn sets no NRPT rules at all.
+- Connections that were open before the tunnel came up keep their way out until they end.
 
 Both use the same list of networks, but **each choice keeps its own ticks**: a network that stays out of the tunnel
 (the campus, the LAN) is rarely one to send into it. At first nothing is ticked for "Only". The choice is
@@ -322,15 +336,15 @@ on     | Local networks | 192.168.0.0/16
 | `on` / `off` | the tick for "Everything, except": `on` = these networks bypass the tunnel. A second one after a slash is the tick for "Only": `off/on` = not ticked for the first, ticked for the second. Without it: not ticked for "Only". |
 | name | shown in the window; unique (case does not matter), at most 40 characters, no `\|` |
 | networks | IPv4 addresses or networks, `a.b.c.d` or `a.b.c.d/n`, separated by commas. Host bits are cleared, duplicates dropped; `/0` and `/1` are refused. |
-| DNS domains (optional) | names under these domains, and reverse lookups of the entry's `/8`, `/16` and `/24` networks, go to the DNS servers of the current network when those lie in the entry's networks (an NRPT rule); all other names go to NordVPN's DNS. No effect with "Only". |
+| DNS domains (optional) | kept in the file, but without effect since 1.12: OpenVPN on Windows applies only one DNS server, so entries cannot add rules of their own. Names under the current network's own DNS domain go to its DNS servers anyway (see above). |
 
-- **Add**: a name and the networks (domain names among them become the DNS domains), then Add or Enter. The entry
+- **Add**: a name and the networks (domain names among them are kept as the DNS domains), then Add or Enter. The entry
   joins the list, ticked for the current choice; the name of an existing entry changes that entry. Without a name, the first network is
   the name.
 - **Remove ...** lists the entries; the ticked ones are removed. **Edit the file** there opens it in Notepad: the
   window reads hand edits the next time it opens. A line it does not understand is reported and kept in the file
   as a comment (`# not understood: ...`).
-- While OpenVPN is connected, every change applies at once (the tunnel restarts in place, see below).
+- While OpenVPN is connected, every change applies at once (openvpn restarts on the same server, see below).
 - With **Connect with: NordVPN app** the tick boxes are unticked and grey (the app sends everything through the
   tunnel); the choice stays saved and comes back with OpenVPN.
 - **Default entries:** a new list starts with the entries of `bypass-networks-default.txt`, which comes with the
@@ -375,9 +389,10 @@ How it works:
 - **Only the ticked networks:** the config refuses the default route and the DNS servers that NordVPN's server sends
   (`pull-filter ignore`) and sets a route into the tunnel for each ticked network.
 - **Changing the options while connected** applies them right away: SouthTray rewrites the bypass block of the
-  config and lets openvpn restart on the same server (`signal SIGHUP`). About 10 s; traffic goes out directly
-  meanwhile. When openvpn 2.7.9 hangs while closing the TAP adapter (seen in about half of the restarts here),
-  SouthTray ends it and starts it again with the new config (about 20 s).
+  config, ends openvpn and starts it again on the same server. About 10 s; traffic goes out directly meanwhile.
+  Not a restart in place (`signal SIGHUP`): with the address set through the service, openvpn 2.7.10 then skips
+  deleting its routes into the tunnel, and the old ones stay; and 2.7.9 hung in about half of those restarts. When
+  openvpn ends, the service removes its routes and DNS rules.
 - **Management commands go out one at a time**: openvpn 2.7.9 misread two commands arriving in one packet.
   openvpn logs at `verb 2`; `verb 3` would put the username into `openvpn.log`.
 - **Safety:** OpenVPN blocks nothing, and the config has no `persist-tun`, so routes disappear while openvpn

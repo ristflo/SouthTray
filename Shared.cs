@@ -40,10 +40,13 @@ namespace SouthTray
     // recognised again (1.8 and 1.9 left them behind, see OpenVpn.OpenForQuery), and leftover ones can be ended.
     // Notifications show the connection while the window is closed; the window leaves the front with the focus.
     // 1.11 renamed: the program was called NordTray up to 1.10 (see OldNames).
+    // 1.12 OpenVPN, everything except the ticked networks: private networks always outside the tunnel, all names by
+    //      NordVPN's DNS (an NRPT rule for every name, the network's own domain excepted); changes while connected restart
+    //      openvpn instead of SIGHUP.
     // Keep SouthTray.manifest and SouthTray-admin.manifest in step (Build-SouthTrayPortable.ps1 checks it).
     static class AppInfo
     {
-        public const string Version = "1.11";
+        public const string Version = "1.12";
         public const string FileVersion = Version + ".0.0";
         // What the helper (SouthTray-admin.exe) can do, as a number in its product version ("helper-level 4"), so that the
         // tray can tell without starting it. 1 extras with analytics, 2 NordVPN's protocol, 3 the tunnel check for
