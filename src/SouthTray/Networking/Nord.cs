@@ -107,6 +107,9 @@ namespace SouthTray
 
         public static void StartApp()
         {
+            // without its window: "start minimized" on for this start (see WindowedStart); the start goes ahead without it
+            try { if (StartMinimized() == false) { SetStartMinimized(true); HiddenStartPending = true; } }
+            catch (Exception ex) { Log.Write("NordVPN app: \"start minimized\" not switched on: " + ex.Message); }
             ProcessStartInfo si = new ProcessStartInfo(Paths.NordExe, "--auto-start");       // the way Windows starts it at sign-in: tray only
             si.UseShellExecute = false; si.WorkingDirectory = Path.GetDirectoryName(Paths.NordExe);
             using (Process p = Process.Start(si)) { if (p != null) HideLogo(p.Id); }
@@ -192,6 +195,11 @@ namespace SouthTray
                 catch (Exception ex) { Log.Write("could not end the NordVPN app: " + ex.Message); }
                 finally { p.Dispose(); }
             }
+            // the app SouthTray started without its window is gone: the next start opens it again (also for a "--do"
+            // process, whose tray does not know of the start). The callers hold TakeAppControl.
+            if (closed)
+                try { WindowedStart(); }
+                catch (Exception ex) { Log.Write("NordVPN app: \"start minimized\" not switched off: " + ex.Message); }
             return closed;
         }
 
@@ -485,17 +493,19 @@ namespace SouthTray
         [DllImport("winsqlite3.dll")] static extern int sqlite3_finalize(IntPtr stmt);
         static byte[] Z(string s) { return Encoding.UTF8.GetBytes(s + "\0"); }
 
-        static string Sql(bool write, string sql, string arg)
+        static string Sql(bool write, string sql, string arg) { return Sql(Paths.MeshDb, "the Meshnet settings", write, sql, arg); }
+        // file: one of the app's SQLite files; what: its name in messages
+        static string Sql(string file, string what, bool write, string sql, string arg)
         {
             IntPtr db; string result = null;
-            int rc = sqlite3_open_v2(Z(Paths.MeshDb), out db, write ? 2 : 1, IntPtr.Zero);
-            if (rc != 0) { sqlite3_close(db); throw new Exception("the Meshnet settings of the NordVPN app cannot be opened (code " + rc + ")"); }
+            int rc = sqlite3_open_v2(Z(file), out db, write ? 2 : 1, IntPtr.Zero);
+            if (rc != 0) { sqlite3_close(db); throw new Exception(what + " of the NordVPN app cannot be opened (code " + rc + ")"); }
             try
             {
                 sqlite3_busy_timeout(db, 3000);
                 IntPtr st;
                 rc = sqlite3_prepare_v2(db, Z(sql), -1, out st, IntPtr.Zero);
-                if (rc != 0) throw new Exception("the Meshnet settings of the NordVPN app have an unexpected layout (code " + rc + ")");
+                if (rc != 0) throw new Exception(what + " of the NordVPN app have an unexpected layout (code " + rc + ")");
                 try
                 {
                     if (arg != null) { byte[] v = Encoding.UTF8.GetBytes(arg); sqlite3_bind_text(st, 1, v, v.Length, new IntPtr(-1)); }
@@ -505,7 +515,7 @@ namespace SouthTray
                         IntPtr p = sqlite3_column_text(st, 0); int n = sqlite3_column_bytes(st, 0);
                         if (p != IntPtr.Zero) { byte[] b = new byte[n]; Marshal.Copy(p, b, 0, n); result = Encoding.UTF8.GetString(b); }
                     }
-                    else if (rc != 101) throw new Exception("the Meshnet settings of the NordVPN app could not be " + (write ? "changed" : "read") + " (code " + rc + ")");
+                    else if (rc != 101) throw new Exception(what + " of the NordVPN app could not be " + (write ? "changed" : "read") + " (code " + rc + ")");
                 }
                 finally { sqlite3_finalize(st); }
             }
@@ -529,6 +539,53 @@ namespace SouthTray
         {
             Sql(true, "UPDATE Settings SET Value=? WHERE Key='Meshnet:Enabled'", on ? "True" : "False");
             if (MeshSetting() != on) throw new Exception("the Meshnet setting of the NordVPN app could not be changed");
+        }
+
+        // ---- how the app starts: with or without its window, and by itself at sign-in
+        // Since NordVPN 8.18 the app's setting "start minimized" (App:StartMinimized in settings.db) decides at every start
+        // whether the window opens: also for "--auto-start", and also when the user starts it. SouthTray needs both kinds:
+        // its own starts without the window, the user's starts with it (else the app only sits in the tray, and the closing
+        // check ends it after 45 s). So the setting is on only while an app that SouthTray started in the background runs:
+        // StartApp switches it on just before, and WindowedStart switches it off again once no app runs. An app that
+        // already runs and is started again (Open NordVPN, the Start menu) shows its window either way.
+        static readonly string AppSettingsDb = Path.Combine(Paths.NordData, "settings.db");
+        const string AppSettings = "the settings";
+        // StartApp switched "start minimized" on: switch it off as soon as the app is gone
+        public static volatile bool HiddenStartPending;
+
+        // null: no such setting (no settings yet, or a version of the app without it)
+        static bool? StartMinimized()
+        {
+            if (!File.Exists(AppSettingsDb)) return null;
+            string v = Sql(AppSettingsDb, AppSettings, false, "SELECT Value FROM Settings WHERE Key='App:StartMinimized'", null);
+            if (v == null) return null;
+            return string.Equals(v, "True", StringComparison.OrdinalIgnoreCase);
+        }
+        static void SetStartMinimized(bool on)
+        {
+            Sql(AppSettingsDb, AppSettings, true, "UPDATE Settings SET Value=? WHERE Key='App:StartMinimized'", on ? "True" : "False");
+            if (StartMinimized() != on) throw new Exception("the setting \"start minimized\" of the NordVPN app could not be changed");
+        }
+        // "start minimized" off, while no app runs. Hold TakeAppControl, so that no start comes in between.
+        // true: it was on and is off now
+        public static bool WindowedStart()
+        {
+            if (AppRunning()) return false;
+            bool changed = false;
+            if (StartMinimized() == true) { SetStartMinimized(false); changed = true; }
+            HiddenStartPending = false;
+            return changed;
+        }
+
+        // NordVPN's own start at sign-in: since 8.18 the task "\NordVPN scheduled start" ("--scheduled-start --auto-start"),
+        // before an entry under Run (which the installers switch off). SouthTray does at sign-in what that start is for
+        // (Meshnet, and the VPN as it was), and with "start minimized" off the app would open its window there. So the task
+        // is disabled - not deleted: NordVPN's own option or Task Scheduler switch it on again. Only a task that starts
+        // NordVPN.exe. true: it was on and is off now
+        public const string AutostartTask = "NordVPN scheduled start";
+        public static bool AutostartOff()
+        {
+            return Tasks.DisableOther("\\", AutostartTask, Path.GetFileName(Paths.NordExe));
         }
 
         // ---- Meshnet devices: the last "Meshnet map" the app wrote to its log

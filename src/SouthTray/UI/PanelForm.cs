@@ -346,7 +346,24 @@ namespace SouthTray
             btnAnalysis.Text = "Analysis"; btnAnalysis.AutoSize = true; btnAnalysis.Margin = Padding.Empty;
             btnAnalysis.Click += delegate { Hide(); tray.ShowAnalysis(); };
             tips.SetToolTip(btnAnalysis, "Measures the load of NordVPN's processes and services (and of SouthTray and OpenVPN):\nprocessor, memory, I/O operations and data read and written per hour.");
-            btnOpenApp.Click += delegate { try { if (Nord.Installed) using (Process.Start(Paths.NordExe)) { } Hide(); } catch (Exception ex) { tray.Message = ex.Message; RefreshView(); } };
+            btnOpenApp.Click += delegate
+            {
+                try
+                {
+                    if (!Nord.Installed) return;
+                    // not running: "start minimized" off first, else the app would only go to the tray (an app that already
+                    // runs opens its window either way). Skipped while an action works on the app.
+                    if (Nord.TakeAppControl(0))
+                    {
+                        try { if (Nord.WindowedStart()) Log.Write("NordVPN app: \"start minimized\" switched off before opening it"); }
+                        catch (Exception ex) { Log.Write("NordVPN app: \"start minimized\" not checked: " + ex.Message); }
+                        finally { Nord.ReleaseAppControl(); }
+                    }
+                    using (Process.Start(Paths.NordExe)) { }
+                    Hide();
+                }
+                catch (Exception ex) { tray.Message = ex.Message; RefreshView(); }
+            };
             btnReset.Text = "Reset connection"; btnReset.AutoSize = true; btnReset.Margin = new Padding(8, 0, 0, 0); btnReset.Anchor = AnchorStyles.Left;
             btnReset.Click += delegate { if (tray.ResetReady || OpenVpn.Running) tray.ManualReset(); else tray.SetupReset(); };
             resetTips = tips;

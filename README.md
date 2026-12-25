@@ -88,6 +88,13 @@ All of this is visible in the window or its log, and each item says how to chang
   7.5 seconds; NordVPN has no switch against it. SouthTray watches for that window (every 5 ms, for at most 20
   seconds after it started the app) and asks it to hide, so a blink of about 0.1 s remains. Nothing else of the
   app is touched.
+- **It keeps the NordVPN app's start right.** Since NordVPN 8.18 the app's setting "start minimized" applies to
+  every start, also when you start it yourself: the app then only goes to the tray, and the option above would
+  end it. SouthTray switches that setting on only for its own starts in the background, and off again as soon
+  as the app is gone (also before **Open NordVPN**, and every 10 minutes). While SouthTray starts with Windows,
+  it also disables NordVPN's own start at sign-in (the task "NordVPN scheduled start", not deleted): SouthTray
+  brings back Meshnet and the VPN at sign-in itself. To let NordVPN start by itself again, untick **Start with
+  Windows** and switch NordVPN's own option on.
 - **It watches the tunnel**, every 30 seconds while connected. If nothing gets through for about 40 seconds
   although the local network answers, it restarts NordVPN's service through the reset task (or reconnects
   OpenVPN) and connects again once - at most every 10 minutes - and says so in a red notification.

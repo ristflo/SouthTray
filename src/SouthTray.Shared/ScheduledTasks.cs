@@ -154,6 +154,25 @@ namespace SouthTray
             Call(folder, "RegisterTask", name, xml, 6, null, null, 3, null);
         }
         public static void Delete(string name) { Call(Call(Scheduler(), "GetFolder", ResetPaths.TaskFolder), "DeleteTask", name, 0); }
+
+        // Disables another program's task (folder, e.g. "\"), if it is enabled and its only action starts a program with
+        // this file name. Changes only the task's "enabled" flag. Works without administrator rights for a task that the
+        // user may change (as one that a program registered for this user). true: it was enabled and is disabled now
+        public static bool DisableOther(string folderPath, string name, string exeName)
+        {
+            object t;
+            try { t = Call(Call(Scheduler(), "GetFolder", folderPath), "GetTask", name); }
+            catch (Exception ex) { if (NotFound(HResult(ex))) return false; throw; }
+            if (!(bool)Get(t, "Enabled")) return false;
+            object def = Get(t, "Definition"), actions = Get(def, "Actions");
+            if ((int)Get(actions, "Count") != 1) return false;
+            object a = actions.GetType().InvokeMember("Item", BindingFlags.GetProperty, null, actions, new object[] { 1 });
+            if ((int)Get(a, "Type") != 0) return false;                       // TASK_ACTION_EXEC
+            string path = Environment.ExpandEnvironmentVariables(((Get(a, "Path") as string) ?? "").Trim().Trim('"'));
+            if (!string.Equals(Path.GetFileName(path), exeName, StringComparison.OrdinalIgnoreCase)) return false;
+            t.GetType().InvokeMember("Enabled", BindingFlags.SetProperty, null, t, new object[] { false });
+            return !(bool)Get(t, "Enabled");
+        }
     }
 
     // "\WindowsOptimization\Reset NordVPN connection": restarts NordVPN's service when the VPN is stuck.

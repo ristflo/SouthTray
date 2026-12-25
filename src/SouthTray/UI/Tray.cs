@@ -138,6 +138,7 @@ namespace SouthTray
             ThreadPool.QueueUserWorkItem(delegate
             {
                 List<string> on = new List<string>(); bool services = false, giveBack = false, task = false; string update = null, updateProblem = "", installed = "", settingsProblem = "";
+                if (!skipUpdate) KeepAppStartLocked();
                 try
                 {
                     string state;
@@ -575,6 +576,7 @@ namespace SouthTray
                     OpenVpn.Attach(Preferences);                            // an openvpn started earlier, or by "--do"
                     if ((DateTime.Now - leftoversSeen).TotalSeconds > 60) { leftoversSeen = DateTime.Now; swept = OpenVpn.SweepLeftovers(45); leftovers = OpenVpn.LeftoverCount; }
                     st = ReadState();
+                    if (Nord.HiddenStartPending) KeepAppStart(false);       // the app SouthTray started without its window is gone
                 }
                 catch (Exception ex) { Log.Write("state not readable: " + ex.Message); }
                 finally
@@ -632,6 +634,24 @@ namespace SouthTray
             if ((DateTime.Now - started).TotalSeconds < 45) return;
             checking = true;
             ThreadPool.QueueUserWorkItem(delegate { CheckApp(started); });
+        }
+
+        // How the NordVPN app starts (see Nord.WindowedStart and Nord.AutostartOff): "start minimized" off while no app
+        // runs, so that the user's own start opens the window; and, while SouthTray starts with Windows, NordVPN's own
+        // start at sign-in off. The caller holds Nord.TakeAppControl. all: false checks only "start minimized"
+        void KeepAppStart(bool all)
+        {
+            try { if (Nord.WindowedStart()) Log.Write("NordVPN app: \"start minimized\" switched off, so that the app opens its window when started"); }
+            catch (Exception ex) { Log.Write("NordVPN app: \"start minimized\" not checked: " + ex.Message); }
+            if (!all) return;
+            try { if (Autostart.Enabled && Nord.AutostartOff()) Log.Write("NordVPN's own start at sign-in disabled (task \"" + Nord.AutostartTask + "\"): SouthTray restores Meshnet and the VPN at sign-in"); }
+            catch (Exception ex) { Log.Write("NordVPN's own start at sign-in not checked: " + ex.Message); }
+        }
+        void KeepAppStartLocked()
+        {
+            if (!Nord.TakeAppControl(0)) return;                                // an action works on the app: next time
+            try { KeepAppStart(true); }
+            finally { Nord.ReleaseAppControl(); }
         }
 
         // Ends the NordVPN app that runs without a window, if it is safe. Runs on a worker thread, and only while no action
