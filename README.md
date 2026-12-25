@@ -25,10 +25,10 @@ Get-AuthenticodeSignature .\SouthTray.exe, .\SouthTray-admin.exe, .\SouthTray.ca
 Test-FileCatalog -Path . -CatalogFilePath .\SouthTray.cat -FilesToSkip SouthTray.cat
 ```
 
-The signer must be that thumbprint and the catalog `Valid`. `Status` is `Valid` where the certificate is
-trusted and `UnknownError` elsewhere (the signature is intact, its root is unknown) - never `HashMismatch`
-or `NotSigned`. Windows SmartScreen and the administrator prompt show an unknown publisher, because the
-certificate is not one Windows knows: run SouthTray only after this check.
+Check the installer signature too before running it as administrator. Every signer must match the
+published thumbprint. The catalog and all signature statuses must be `Valid`. A self-signed certificate
+may be untrusted on a new PC. If verification fails, stop and check with the publisher or administrator.
+The installer does not add a certificate to a trust store.
 
 **Start - portable.** Unpack the zip into a folder of its own (not Program Files), keep `SouthTray-admin.exe`
 next to `SouthTray.exe`, and start `SouthTray.exe`. Click the shield once, press **Set up reset** and allow
@@ -37,9 +37,8 @@ the administrator prompt. Tick **Start with Windows** if wanted.
 **Start - into Program Files.** In a PowerShell started as administrator, in the folder with the zip and the
 installer: `powershell -ExecutionPolicy Bypass -File .\Install-SouthTray.ps1`. It checks the zip (catalog,
 both signatures by the pinned certificate, versions) in a new folder before it changes anything, installs
-into `C:\Program Files\SouthTray`, sets up the reset task, the autostart and a Start menu entry. On a PC
-whose Defender you manage yourself it first adds Defender exclusions for exactly SouthTray's files; on a
-managed PC (domain, Entra ID, Defender policy) only with `-Force`.
+into `C:\Program Files\SouthTray`, and sets up the tasks, autostart and a Start menu entry.
+The installer leaves Defender settings and existing exclusions alone.
 
 **When Windows asks for administrator rights.** Only `SouthTray-admin.exe` ever runs with them, and SouthTray
 checks its signature (same certificate and version as SouthTray itself) before it asks:
@@ -50,7 +49,7 @@ checks its signature (same certificate and version as SouthTray itself) before i
 | The first time an extra is unticked, or a NordVPN protocol is chosen | registers the task **SouthTray extras** |
 | **Install OpenVPN** / **Repair OpenVPN** | installs OpenVPN through winget; an account without administrator rights goes into "OpenVPN Administrators" |
 | **Update NordVPN** (only while NordVPN's updater is unticked) | downloads, checks and installs NordVPN's update |
-| `SouthTray.exe --uninstall` | gives back what SouthTray changed in NordVPN, removes the tasks and itself |
+| `SouthTray.exe --uninstall` | gives back what SouthTray changed in NordVPN, removes the tasks and lists files for manual cleanup after success |
 
 The two tasks have no trigger; SouthTray starts them, and they run without a prompt.
 
@@ -62,7 +61,7 @@ The two tasks have no trigger; SouthTray starts them, and they run without a pro
 | Portable, in a folder it cannot write | `%LOCALAPPDATA%\SouthTray` |
 | Installed by `Install-SouthTray.ps1` (Program Files) | `%LOCALAPPDATA%\SouthTray` of each user |
 | Installed by `Install-SouthTrayDev.ps1` (for a build of your own) | `%LOCALAPPDATA%\WindowsOptimization\SouthTray` |
-| All copies: the tasks' helper, their logs (`reset-nordvpn.log`, `setup-southtray.log`), the record of what SouthTray changed in NordVPN (`southtray-extras.txt`), NordVPN's settings files before SouthTray's last change (`nordvpn-settings-before\`) | `C:\Program Files\WindowsOptimization` |
+| All copies: the tasks' helper, their logs (`reset-nordvpn.log`, `setup-southtray.log`), the record of what SouthTray changed in NordVPN (`southtray-extras.txt`, `southtray-profiles-v1.txt`), NordVPN's settings files before SouthTray's last change (`nordvpn-settings-before\`) | `C:\Program Files\WindowsOptimization` |
 
 **Remove.**
 
@@ -113,13 +112,15 @@ Every download is limited in size and must be https on those hosts, redirects in
 
 **Diagnostics.** `SouthTray.exe --dump <file>` writes what SouthTray sees, for sharing: device names and addresses,
 the user's and the PC's name and the profile folder left out, and no location lookup when `lookup=0`
-(`--dump <file> --full` keeps everything). The analysis window has **Save for sharing** for the same.
+(`--dump <file> --full` includes local details). Failed checks return a nonzero exit code.
+**Save for sharing** in Analysis omits machine identity, paths, events and service labels.
 
 ## Using SouthTray
 
-A shield in the notification area. Green: connected. Grey: not connected. Amber: working, or the tunnel is up
-but Windows routes internet traffic past it. Red: the tunnel is up but nothing gets through. A blue dot:
-Meshnet is on.
+The star in the tray shield turns green when the tunnel is up and Windows confirms the sampled IPv4
+route through the expected interface. Amber indicates work in progress, an unverified route or traffic
+routed outside the tunnel. Grey means disconnected. Red means traffic checks are failing. The blue dot
+indicates Meshnet. A route sample cannot establish the path of every application or IPv6 destination.
 
 | Action | Result |
 | --- | --- |
@@ -198,7 +199,11 @@ understood; it waits for an action of the tray to finish):
 | `reset` | NordVPN's service (the reset task) | - |
 | `ovpn-bypass:<names>` (entry names from `bypass-networks.txt`, separated by commas, e.g. `"ovpn-bypass:Local networks,Office"`; or `none`) | OpenVPN, while the tray does not run: everything through the tunnel except these | the choice, and which entries are ticked for it |
 | `ovpn-only:<names>` (the same names; or `none`) | OpenVPN, while the tray does not run: only these through the tunnel | the choice, and which entries are ticked for it |
-| `ovpn-config[:...]` | writes the OpenVPN config for the first recommended server, without connecting | - |
+| `ovpn-config[:...]` | writes `openvpn\preview.ovpn` for the first recommended server without replacing the live configuration | - |
+
+Use `none` to clear all selections. A literal entry named `none` is written as `%6Eone`.
+Encode commas in names as `%2C` and percent signs as `%25`. A missing list, empty country or extra
+argument returns exit code 2. Stop the tray before changing a running OpenVPN session from the CLI.
 
 ## NordVPN's extras: each one left alone or kept off
 
@@ -218,11 +223,18 @@ it again.
 | NordVPN's updater | the service `NordUpdaterService` | disables and stops it; NordVPN then gets no updates while SouthTray is closed (while it runs, SouthTray looks for them, see below) | gives the service back (automatic start, started) |
 | Analytics (telemetry beyond the essential) | the data consent the app and the service read at their start: `HKLM\SOFTWARE\NordSec\InstalledProducts\NordVPN\DataConsentV2`, value `Consent` (Undefined 0, EssentialOnly 1, All 2, Analytics 3, Advertising 4) | sets it to EssentialOnly - what the most restrictive choice in the app stores; applies at NordVPN's next start | gives back the value from before, unless it was changed meanwhile |
 
-How:
+### Restoring a previous setting
 
-- **Only what SouthTray changed comes back.** Before it changes anything, the helper records how it was in
-  `C:\Program Files\WindowsOptimization\southtray-extras.txt`: each service's start type, the data consent, each
-  switch it set to off, and the protocol before its first change. A service someone else disabled stays as it is.
+- The helper records service start modes and the presence and value of consent in
+  `C:\Program Files\WindowsOptimization\southtray-extras.txt`. It leaves NordVPN's timestamp alone.
+  `southtray-profiles-v1.txt` records each changed JSON field separately for each profile and backup.
+  The helper keeps conflicting values and reports incomplete recovery. Preserve both records and the
+  `nordvpn-settings-before` folder until recovery succeeds.
+- **When upgrading from an older helper**, preserve any existing recovery records first. Earlier
+  records may lack profile identity. The new helper refuses to guess. For a legacy conflict, compare
+  each profile and backup with a known original, restore the intended choices in NordVPN, and keep the
+  records for review before retiring any obsolete entry. A failed removal leaves the helper available
+  for a retry.
 - **NordVPN's settings, at known keys only, as one transaction.** The switches live in
   `C:\ProgramData\NordVPN\settings\<8 hex digits>.json` (and its `.bak`), which `nordvpn-service` writes and keeps
   in memory. The helper reads each file as JSON and changes only true/false members of the object `SettingsDto`
@@ -240,7 +252,7 @@ How:
 - **One service change at a time.** The reset, the extras and an update hold one lock in the helper; a request
   that finds it taken waits up to 4 minutes, then reports that it did nothing.
 - **Each request has an id.** SouthTray starts the task with its wishes, e.g. `tp=0,dwm=1,upd=1,ana=1,id=0123abcd`
-  (accepted only in exactly that form), and reads the result line of that id: ok, deferred (left for later),
+  (service-only maintenance adds `settings=0` before the id), and reads the result for that id. The outcomes are ok, deferred,
   partly done, or failed. SouthTray acts at once after a change in the window, and otherwise checks a minute after
   its start, every 10 minutes and after each action. It changes NordVPN's settings by itself at most once a day:
   if NordVPN keeps switching something back on, the window says so instead of restarting the service over and
@@ -249,8 +261,9 @@ How:
   exactly SouthTray's helper in `C:\Program Files\WindowsOptimization` with its switch. A task of that name that
   runs anything else is left alone and shown as a conflict; one that cannot be read counts as "not readable", not
   as missing.
-- **The helper's abilities** are in its product version ("helper-level 4"); a helper older than the tray is set up
-  again with the next extras change (helpers of 1.7 are recognised by their text).
+- **Helper level 5** supports profile recovery and service-only requests. Renew an older helper
+  through setup before changing extras or protocol. Tasks must also match the current user, interactive
+  logon and elevated run level.
 
 **NordVPN updates** (only while the updater is unticked): SouthTray reads NordVPN's own update feed (named in
 `HKLM\SOFTWARE\NordSec\InstalledProducts\NordVPN`). A newer version is announced once and offered as **Update
@@ -363,23 +376,20 @@ How it works:
   OpenVPN GUI. openvpn runs with `--disable-dco` on the TAP-Windows6 adapter.
 - **Connecting:** NordVPN's API recommends three OpenVPN servers for the location. From NordVPN's config file for
   the first, SouthTray takes only the server addresses (IPv4 with a port 1-65535), the CA certificate and the
-  tls-auth key, each checked and written anew; every other line of its config (`openvpn\southtray.ovpn`) is fixed
+  tls-auth key, each checked and written anew; every other line of its config (`openvpn\southtray-<owner>.ovpn`) is fixed
   in SouthTray, and the file is written whole or not at all. OpenVPN's Interactive Service starts openvpn.exe for
   the user (SouthTray checks that the service pipe belongs to that service) and sets routes and DNS.
 - **The management connection** (127.0.0.1, a random port and password) is used only after Windows' TCP table
   shows that its other end belongs to the very openvpn SouthTray started; otherwise nothing - not the management
   password, not the credentials - is sent. SouthTray recognises its openvpn later by process id, program path and
   start time (`openvpn\session.dat`), never by the process id alone; if it cannot be ended, the session record stays.
-- **No openvpn stays behind.** SouthTray holds the openvpn it starts by a process handle, from the start until it has
-  ended: whether it runs, and ending it, depend on nothing else. If anything goes wrong after the start, SouthTray ends
-  it before it reports the error, and it never starts a second one while the first cannot be ended. **Exit** asks
-  whether to disconnect OpenVPN first; left running, it is taken over at SouthTray's next start.
-- **Should one stay behind anyway** (SouthTray crashed while starting it, or it comes from another version), the tray
-  looks every minute for openvpn processes of this sign-in that SouthTray started (by program path, config name and
-  options) but that fit no session record, and ends those it already saw at the look before, with a notification.
-  Until then the window shows them with **End now**; connecting and disconnecting with OpenVPN end them too. The
-  connection of a second SouthTray copy (another folder) counts as one of them; an openvpn with another config is
-  never touched.
+- **OpenVPN ownership.** Each data folder has a unique `openvpn\owner.id`. The process uses a
+  configuration with that identifier in its name. Cleanup checks the executable, sign-in, command
+  line, process start and owner. An ambiguous process or a second copy can block a new connection.
+  Disconnect it from the copy that started it. Preserve the original folder for recovery.
+- **Exit** waits for the current action to finish. If OpenVPN is still running, you can disconnect
+  or leave the session for this copy to pick up on its next start. A legacy session without recorded
+  routing information stays unverified until reconnected.
 - **Where leftovers came from (1.8 and 1.9):** OpenVPN's service starts openvpn with access rights that refuse one of
   the questions Windows programs usually ask about a process (PROCESS_QUERY_LIMITED_INFORMATION). SouthTray 1.8 began to
   check the program path that way, got no answer and took its own openvpn for ended: it gave up after a second, tried
@@ -439,12 +449,19 @@ leftover pipes; the window mentions leftover connections only from 80 on, and of
 ## Building
 
 ```text
-SouthTray.cs                   SouthTray.exe: tray icon, window, NordVPN app and OpenVPN control (C# 5)
-Analysis.cs                    SouthTray.exe: the Analysis window
-SouthTrayAdmin.cs              SouthTray-admin.exe: everything that needs administrator rights
-Shared.cs                      used by both: version, the tasks, signatures, downloads, NordVPN's settings
+SouthTray.cs                   tray and CLI entry point
+SouthTrayAdmin.cs              helper entry point
+Shared.cs                      version, assembly metadata and compatibility names
+Analysis.cs                    Analysis window and reporting
+src\SouthTray\                 connection coordinator, configuration, networking, OpenVPN, UI and analysis
+src\SouthTray.Shared\          task definitions, recovery, service APIs, signature and download checks
+src\SouthTray.Admin\           setup, service reset, extras and update operations
+tests\Run-Tests.ps1            isolated regression suite
+tools\BuildInputs.ps1          developer build inputs, fingerprints and staging
 SouthTray.rsp, SouthTray-admin.rsp  compiler options of the two exes
 SouthTray.manifest, SouthTray-admin.manifest  their manifests;  SouthTray.ico  their icon
+icons\                         the icon as SVG: app-icon.svg (from 64 px), app-icon-small.svg (16 to 48 px), tray.svg
+tools\Build-SouthTrayIcon.ps1           draws SouthTray.ico from the SVG files (the tray icon is drawn by Tray.cs)
 Build-SouthTrayPortable.ps1    builds and signs: a developer build, or a release (-Release); see RELEASING.md
 New-SouthTraySigningCert.ps1   creates the self-signed code signing certificate (once; key in your certificate store)
 SouthTray-codesign.cer         its public part (pinned in Install-SouthTray.ps1)
@@ -470,29 +487,22 @@ A build of your own needs your own certificate: run `New-SouthTraySigningCert.ps
 `Install-SouthTray.ps1` (`$Publisher`). Without it, the developer build still works, unsigned.
 
 ```powershell
-.\Build-SouthTrayPortable.ps1            # developer build: dist\SouthTray-<version>\ and a -dev.zip
+.\tests\Run-Tests.ps1                    # offline tests, including installer rollback
+.\Build-SouthTrayPortable.ps1 -NoSign    # unsigned development build for local tests
 .\Build-SouthTrayPortable.ps1 -Release   # a release (committed sources, signed with time stamp, catalog, hashes)
 .\Start-SouthTrayDev.ps1 -Build          # build and run the developer copy from run\
 ```
 
-`Install-SouthTrayDev.ps1` and `Start-SouthTrayDev.ps1` rebuild when any compiler input (every `.cs`, `.rsp`,
-`.manifest`, the icon or the build script) is newer than the build.
+The developer scripts rebuild if the input or output hashes differ, including the routing defaults.
+A release goes into `dist\v<version>\`. Use a fresh version for each release. The release installer
+requires a signed catalog and rejects an unsigned developer archive.
 
 ## Antivirus
 
-A program that watches another program, ends its processes and starts scheduled tasks can look suspicious to an antivirus program; a heuristic detection of an early version was reported once. Since
-then: one build for every copy (the same hash everywhere), real program metadata, everything elevated in the
-small helper, no `whoami`, `net`, `sc` or `schtasks` (Windows APIs instead; `schtasks.exe` only as the offline
-fallback that starts the reset task), and the test switches only in a test build. A false positive on a real
-release is handled as in [RELEASING.md](RELEASING.md#a-false-positive).
-
-`Install-SouthTray.ps1` adds Defender exclusions for exactly `SouthTray.exe`, `SouthTray-admin.exe` and the
-task's `C:\Program Files\WindowsOptimization\SouthTray-admin.exe`, and for the zip and the unpacked files only
-while it checks them - on a PC whose Defender you manage yourself; on a managed PC (domain, Entra ID, Defender
-policy) only with `-Force`. There, exclusions have to come from its IT. The self-signed certificate
-proves that files are unchanged and that releases come from the same key; antivirus programs and SmartScreen
-ignore it. An organisation could allow SouthTray by this certificate (an AppLocker or WDAC publisher rule) instead
-of by hash.
+SouthTray uses Windows APIs for process and scheduled task control. Test switches are compiled only
+with `-TestHooks`. If antivirus flags a release, follow the [verification steps](RELEASING.md#a-false-positive).
+The installer leaves protection settings unchanged during installation, validation and removal.
+The legacy `-NoDefender` parameter remains accepted for compatibility.
 
 ## License
 

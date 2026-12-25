@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>SouthTray</title>
+  <!-- The program icon from 64 px (design A, Southern Cross): a shield of night sky with the Southern Cross, on the tile of CopyFixPaste. tools\make-icons.ps1 turns it into SouthTray.ico. -->
+  <defs>
+    <linearGradient id="tile" gradientUnits="userSpaceOnUse" x1="128" y1="8" x2="128" y2="248">
+      <stop offset="0" stop-color="#1B4A68"/><stop offset="0.5" stop-color="#10263F"/><stop offset="1" stop-color="#080F1E"/>
+    </linearGradient>
+    <radialGradient id="glow" gradientUnits="userSpaceOnUse" cx="128" cy="8" r="130">
+      <stop offset="0" stop-color="#7FD6DE" stop-opacity="0.75"/><stop offset="1" stop-color="#2F8FA3" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" gradientUnits="userSpaceOnUse" x1="128" y1="8" x2="128" y2="248">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.5"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="metal" gradientUnits="userSpaceOnUse" x1="128" y1="40" x2="128" y2="224">
+      <stop offset="0" stop-color="#F4F8FB"/><stop offset="1" stop-color="#93A5B6"/>
+    </linearGradient>
+    <linearGradient id="board" gradientUnits="userSpaceOnUse" x1="128" y1="40" x2="128" y2="224">
+      <stop offset="0" stop-color="#4A5C72"/><stop offset="1" stop-color="#1A2433"/>
+    </linearGradient>
+    <linearGradient id="paper" gradientUnits="userSpaceOnUse" x1="90" y1="56" x2="170" y2="212">
+      <stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#DCE5EE"/>
+    </linearGradient>
+    <linearGradient id="night" gradientUnits="userSpaceOnUse" x1="128" y1="52" x2="128" y2="210">
+      <stop offset="0" stop-color="#235E84"/><stop offset="1" stop-color="#0A1628"/>
+    </linearGradient>
+    <linearGradient id="trail" gradientUnits="userSpaceOnUse" x1="28" y1="150" x2="228" y2="150">
+      <stop offset="0" stop-color="#7FEAF2"/><stop offset="0.5" stop-color="#12A5BC"/><stop offset="1" stop-color="#7FEAF2"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#tile)"/>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#glow)"/>
+  <rect x="9" y="9" width="238" height="238" rx="55" fill="none" stroke="url(#rim)" stroke-width="2"/>
+  <path fill="url(#trail)" d="M26 112C26 192 92 236 162 226C198 220 222 196 230 164C214 192 190 208 160 212C100 220 40 184 26 112Z"/>
+  <path fill="none" stroke="url(#trail)" stroke-width="2.5" stroke-linecap="round" d="M34 160C52 206 100 236 150 236C176 236 196 228 210 216"/>
+  <path transform="translate(0 6)" fill="#000000" fill-opacity="0.3" d="M128 40C150 52 178 60 202 60V122C202 170 172 204 128 222C84 204 54 170 54 122V60C78 60 106 52 128 40Z"/>
+  <path fill="url(#metal)" stroke="#5C6F82" stroke-width="1.5" d="M128 40C150 52 178 60 202 60V122C202 170 172 204 128 222C84 204 54 170 54 122V60C78 60 106 52 128 40Z"/>
+  <path fill="url(#night)" d="M128 53C148 63 172 70 191 71V122C191 164 165 194 128 209C91 194 65 164 65 122V71C84 70 108 63 128 53Z"/>
+  <path fill="#FFD166" d="M128 65Q129.17 76.83 141 78Q129.17 79.17 128 91Q126.83 79.17 115 78Q126.83 76.83 128 65Z"/>
+  <path fill="#7FEAF2" d="M90 115Q91.17 126.83 103 128Q91.17 129.17 90 141Q88.83 129.17 77 128Q88.83 126.83 90 115Z"/>
+  <path fill="#7FEAF2" d="M166 106Q166.9 115.1 176 116Q166.9 116.9 166 126Q165.1 116.9 156 116Q165.1 115.1 166 106Z"/>
+  <path fill="#F7A90C" d="M124 157Q125.89 176.11 145 178Q125.89 179.89 124 199Q122.11 179.89 103 178Q122.11 176.11 124 157Z"/>
+  <circle cx="146" cy="150" r="3.5" fill="#FFFFFF"/>
+  <path fill="#FFD166" d="M216 34Q217.08 44.92 228 46Q217.08 47.08 216 58Q214.92 47.08 204 46Q214.92 44.92 216 34Z"/>
+  <path fill="#7FEAF2" d="M38 65Q38.81 73.19 47 74Q38.81 74.81 38 83Q37.19 74.81 29 74Q37.19 73.19 38 65Z"/>
+  <path fill="#7FEAF2" d="M228 105Q228.63 111.37 235 112Q228.63 112.63 228 119Q227.37 112.63 221 112Q227.37 111.37 228 105Z"/>
+  <circle cx="46" cy="44" r="2.5" fill="#FFFFFF"/>
+  <circle cx="214" cy="82" r="2.5" fill="#FFFFFF"/>
+</svg>

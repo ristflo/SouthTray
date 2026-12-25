@@ -20,16 +20,14 @@
     Two modes:
       developer build (default)   dist\SouthTray-<version>\ and dist\SouthTray-<version>-dev.zip. Without the
                                   certificate or the time stamp server it still builds (unsigned, or without time
-                                  stamp) and says so. Install-SouthTray.ps1 installs a -dev.zip only with -Zip.
+    stamp) and says so. An unsigned archive is for manual development testing only.
       -Release                    every check must pass, otherwise nothing is published:
                                     - the sources are committed (no change to a tracked file), the commit is recorded
                                     - signed by exactly that certificate, with a time stamp, signatures intact
                                     - the file versions of both exes and the manifests say <version>
                                     - the catalog is valid for the release files
-                                    - a release of this version that exists with other bytes is never replaced
-                                      (raise AppInfo.Version in Shared.cs); -Force replaces it anyway
-                                  Output: dist\SouthTray-<version>.zip, dist\Install-SouthTray.ps1 (signed), and
-                                  dist\SouthTray-<version>.sha256.txt with the full SHA-256 of both and the commit.
+    - a release folder is immutable, even with -Force. Raise AppInfo.Version before rebuilding.
+    Output under dist\v<version> includes the portable folder, ZIP, signed installer and hashes.
     -TestHooks builds a test copy instead, with the switches only needed for testing (--render, --idle-test,
     --do cancel-test | start-app | ovpn-authtest), into dist\SouthTray-<version>-test\ - not signed, no zip.
 
@@ -45,6 +43,9 @@ param([string]$OutputFolder, [switch]$Release, [switch]$TestHooks, [switch]$NoSi
 $ErrorActionPreference = 'Stop'
 if ($Release -and ($TestHooks -or $NoSign)) { throw '-Release cannot be combined with -TestHooks or -NoSign.' }
 if (-not $OutputFolder) { $OutputFolder = Join-Path $PSScriptRoot 'dist' }
+$OutputFolder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputFolder)
+. (Join-Path $PSScriptRoot 'tools\BuildInputs.ps1')
+. (Get-SouthTraySignatureCheck $PSScriptRoot)
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $csc)) { throw ('The C# compiler of Windows was not found: ' + $csc) }
 
@@ -70,19 +71,64 @@ if ($Release) {
     if (-not $git) { throw 'A release needs git (the commit it is built from is recorded).' }
     Push-Location -LiteralPath $PSScriptRoot
     try {
-        $dirty = @(& git status --porcelain --untracked-files=no 2>$null)
-        $commit = (& git rev-parse HEAD 2>$null | Select-Object -First 1)
-        $untracked = @(& git status --porcelain 2>$null | Where-Object { $_ -match '^\?\? (.*\.(cs|rsp|manifest|ico|ps1|cer)|bypass-networks-default\.txt)$' })
+        $dirty = @(& git status --porcelain --untracked-files=all)
+        if ($LASTEXITCODE) { throw 'Cannot verify source tree status.' }
+        $commit = & git rev-parse --verify HEAD
+        if ($LASTEXITCODE) { throw 'Cannot identify the build commit.' }
+        foreach ($inputFile in Get-SouthTrayInputs $PSScriptRoot) {
+            & git ls-files --error-unmatch -- $inputFile | Out-Null
+            if ($LASTEXITCODE) { throw ('Untracked build input: ' + $inputFile) }
+        }
     } finally { Pop-Location }
     if ($dirty.Count) { throw ('A release is built from committed sources only; changed: ' + (($dirty | ForEach-Object { $_.Substring(3) }) -join ', ')) }
-    if ($untracked.Count) { throw ('Source files are not in git: ' + (($untracked | ForEach-Object { $_.Substring(3) }) -join ', ')) }
     if (-not $commit) { throw 'The commit could not be read.' }
 }
 
-$dir = Join-Path $OutputFolder ('SouthTray-' + $version + $(if ($TestHooks) { '-test' } else { '' }))
-$zip = Join-Path $OutputFolder ('SouthTray-' + $version + $(if ($Release) { '' } else { '-dev' }) + '.zip')
+$outputName = 'SouthTray-' + $version + $(if ($TestHooks) { '-test' } else { '' })
+$destination = Join-Path $OutputFolder $outputName
+$releaseFolder = Join-Path $OutputFolder ('v' + $version)
+if ($Release -and (Test-Path -LiteralPath $releaseFolder)) { throw ('Release already exists: ' + $releaseFolder) }
 
-if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+function Assert-BuildDestination([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $folder = Get-Item -LiteralPath $Path -Force
+    if (-not $folder.PSIsContainer -or ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw ('Unexpected build path: ' + $Path) }
+    $known = 'SouthTray.exe', 'SouthTray-admin.exe', 'bypass-networks-default.txt', 'LICENSE.txt', 'README.txt', 'SouthTray-codesign.cer', 'SouthTray.cat'
+    foreach ($entry in Get-ChildItem -LiteralPath $Path -Force) {
+        if ($entry.Name -notin $known -or $entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw ('Build folder contains other data. Move it first: ' + $entry.FullName)
+        }
+    }
+}
+
+function Complete-DeveloperBuild {
+    Assert-BuildDestination $destination
+    $old = Join-Path $stage 'previous'
+    if (Test-Path -LiteralPath $destination) { [IO.Directory]::Move($destination, $old) }
+    try { [IO.Directory]::Move($dir, $destination) }
+    catch {
+        if (Test-Path -LiteralPath $old) { [IO.Directory]::Move($old, $destination) }
+        throw
+    }
+    if (Test-Path -LiteralPath $old) {
+        Assert-BuildDestination $old
+        foreach ($f in Get-ChildItem -LiteralPath $old -Force) { [IO.File]::Delete($f.FullName) }
+        [IO.Directory]::Delete($old)
+    }
+    if (-not $TestHooks) {
+        $outputZip = Join-Path $OutputFolder (Split-Path -Leaf $zip)
+        if (Test-Path -LiteralPath $outputZip) { [IO.File]::Replace($zip, $outputZip, ($zip + '.old')); [IO.File]::Delete($zip + '.old') }
+        else { [IO.File]::Move($zip, $outputZip) }
+        [IO.File]::WriteAllLines(($destination + '.inputs'), [string[]](Get-SouthTrayFingerprint $PSScriptRoot $destination))
+    }
+    [IO.Directory]::Delete($stage)
+    Write-Host ('Built in ' + $destination)
+}
+
+if (-not $Release) { Assert-BuildDestination $destination }
+$stage = Join-Path $OutputFolder ('.build-' + [guid]::NewGuid().ToString('N'))
+$dir = Join-Path $stage $outputName
+$zip = Join-Path $stage ('SouthTray-' + $version + $(if ($Release) { '' } else { '-dev' }) + '.zip')
 [void][IO.Directory]::CreateDirectory($dir)
 $exe = Join-Path $dir 'SouthTray.exe'
 $admin = Join-Path $dir 'SouthTray-admin.exe'
@@ -102,14 +148,17 @@ $defaults = Join-Path $PSScriptRoot 'bypass-networks-default.txt'
 if (-not (Test-Path -LiteralPath $defaults)) { throw ('Missing: ' + $defaults) }
 Copy-Item -LiteralPath $defaults -Destination $dir
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'LICENSE') -Destination (Join-Path $dir 'LICENSE.txt')
-if ($TestHooks) { Write-Host 'Test build: for this PC only, not signed.'; exit 0 }
 
 # the versions inside the exes
 foreach ($f in $exe, $admin) {
     $v = (Get-Item -LiteralPath $f).VersionInfo
     if ($v.FileVersion -ne ($version + '.0.0')) { throw ((Split-Path -Leaf $f) + ': file version ' + $v.FileVersion + ', not ' + $version + '.0.0') }
 }
-if ((Get-Item -LiteralPath $admin).VersionInfo.ProductVersion -notmatch 'helper-level \d+') { throw 'SouthTray-admin.exe carries no helper level in its product version.' }
+$helperLevel = [regex]::Match([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Shared.cs')), 'const int HelperLevel = (\d+);').Groups[1].Value
+if (-not $helperLevel -or (Get-Item -LiteralPath $admin).VersionInfo.ProductVersion -ne ($version + '.0.0 helper-level ' + $helperLevel)) {
+    throw 'SouthTray-admin.exe product version disagrees with AppInfo.HelperLevel.'
+}
+if ($TestHooks) { Complete-DeveloperBuild; Write-Host 'Test build: for this PC only, not signed.'; return }
 
 # ---- signing
 $cert = $null
@@ -128,12 +177,12 @@ function Set-Signature([string]$file) {
         Write-Host ((Split-Path -Leaf $file) + ': time stamp server not reached - signed WITHOUT time stamp (developer build only)') -ForegroundColor Yellow
         [void](Set-AuthenticodeSignature -FilePath $file -Certificate $cert -HashAlgorithm SHA256)
     }
-    $s = Get-AuthenticodeSignature -FilePath $file
-    # intact and by this very certificate. "Valid" needs the certificate trusted on this PC; "UnknownError" here means an
-    # intact signature whose (self-signed) root is not trusted. A changed file is "HashMismatch".
-    if (-not $s.SignerCertificate -or $s.SignerCertificate.Thumbprint -ne $pinned -or $s.Status -notin 'Valid', 'UnknownError', 'NotTrusted') {
-        throw ((Split-Path -Leaf $file) + ' is not signed as intended: ' + $s.Status + ' ' + $s.StatusMessage)
-    }
+    # the rule of the installer (Test-PinnedSignature in Install-SouthTray.ps1): valid, or intact with only the
+    # self-signed root untrusted on this PC
+    $why = Test-PinnedSignature $file $pinned
+    if ($why) { throw ('Not signed as intended: ' + $why) }
+    $s = Get-AuthenticodeSignature -LiteralPath $file
+    if ($Release -and -not $s.TimeStamperCertificate) { throw ((Split-Path -Leaf $file) + ' has no time stamp - a release needs one.') }
     Write-Host ('signed ' + (Split-Path -Leaf $file) + ': ' + $(if ($s.Status -eq 'Valid') { 'valid, trusted on this PC' } else { 'intact; the certificate is not trusted on this PC' }) + $(if ($s.TimeStamperCertificate) { ', time stamped' } else { ', NO time stamp' }))
 }
 if ($cert) {
@@ -146,7 +195,7 @@ $guide = @'
 SouthTray - a small tray tool for NordVPN
 ========================================
 
-It shows the VPN state as a coloured shield in the notification area and connects, disconnects,
+It shows the VPN state as a coloured star on the shield in the notification area and connects, disconnects,
 switches the country and turns Meshnet on and off - without keeping the big NordVPN app running.
 An independent tool, not made by or affiliated with Nord Security. MIT License (LICENSE.txt).
 
@@ -162,8 +211,11 @@ Check the files before you start
           Format-Table Path, Status, @{n='Signer';e={$_.SignerCertificate.Thumbprint}}
       Test-FileCatalog -Path . -CatalogFilePath .\SouthTray.cat -FilesToSkip SouthTray.cat
   The signer must be __THUMBPRINT__ for all three files, and the catalog must be "Valid".
-  "Status" is "UnknownError" (the certificate is not trusted on this PC) or "Valid" - never
-  "HashMismatch" or "NotSigned". The SHA-256 of the zip is published with the release
+  "Status" is "Valid" where your PC trusts that certificate. Elsewhere it is "UnknownError" with
+  the message "A certificate chain processed, but terminated in a root certificate which is not
+  trusted by the trust provider": the files are unchanged, only the certificate is self-signed.
+  Any other status (such as "HashMismatch" or "NotSigned") or message means: stop.
+  The SHA-256 of the zip is published with the release
   (SouthTray-<version>.sha256.txt). If anything differs, do not run it.
 
 Start
@@ -181,9 +233,8 @@ Start
 Or install it into Program Files
   Install-SouthTray.ps1, which comes next to this zip (not in it), checks the zip (the catalog
   and both signatures, by the certificate above), installs it into C:\Program Files\SouthTray
-  and sets up the reset task, autostart and a Start menu entry. On a PC whose Defender you manage
-  yourself it adds Defender exclusions for exactly SouthTray's files first. Do not unpack the zip
-  first. In a PowerShell started as administrator, in the folder that holds the zip and the script:
+and sets up reset, autostart and a Start menu entry. It leaves Defender settings alone.
+In an administrator PowerShell in the folder containing both files, run
       powershell -ExecutionPolicy Bypass -File .\Install-SouthTray.ps1
   Remove it all again with -Uninstall. Settings and log are then in %LOCALAPPDATA%\SouthTray.
 
@@ -199,8 +250,8 @@ Use
   - "NordVPN extras": a tick box each for Threat Protection (with CyberSec), Dark Web Monitor,
     NordVPN's updater and Analytics. Ticked, SouthTray leaves it as NordVPN has it; by default
     the updater and Analytics are unticked, the other two ticked. Unticked, SouthTray keeps it off - disables its service, ends its processes, switches it off in
-    NordVPN's settings (only while the VPN is off: its service restarts for that). The first
-    untick sets up the task for it (one administrator prompt). Ticked again: what SouthTray changed
+NordVPN's settings (only while the VPN is off). Setup requests the extras task for the
+default choices. Ticked again: what SouthTray changed
     comes back. With the updater unticked, NordVPN gets no updates while SouthTray is closed;
     while it runs, SouthTray looks for them once a day and offers "Update NordVPN".
   - "Protocol": for the NordVPN app Automatic (NordVPN's choice), NordLynx, OpenVPN UDP or TCP;
@@ -247,8 +298,8 @@ Why the reset task
   "\WindowsOptimization\Reset NordVPN connection", which SouthTray starts when nothing gets
   through for about 40 seconds (or when you click "Reset connection"). Its log:
   C:\Program Files\WindowsOptimization\logs\reset-nordvpn.log
-  The second task, "\WindowsOptimization\SouthTray extras", is set up only when you untick an
-  extra (log: setup-southtray.log in the same folder).
+The default choices also request "\WindowsOptimization\SouthTray extras".
+Its log is setup-southtray.log in the same folder.
 
 Never end NordVPN.exe yourself (Task Manager) while it connects - that is exactly how the PC ends up
 offline. SouthTray only ends it in a settled state.
@@ -276,13 +327,13 @@ Files in this folder after the first start
   openvpn\       OpenVPN config and log of the last connection
 '@
 $guide = $guide.Replace('__THUMBPRINT__', $pinned)
+if (-not $cert) { $guide = "UNSIGNED DEVELOPMENT COPY. For local testing only. Signed release instructions do not apply.`r`n" + $guide }
 [IO.File]::WriteAllText((Join-Path $dir 'README.txt'), ($guide -replace "`r?`n", "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
 
 # ---- the catalog: Windows' signed list of the hashes of every file of the release
 if ($cert) {
     # outside the folder it lists, with the extension .cat (New-FileCatalog takes any other path for a folder)
-    $catTmp = Join-Path $OutputFolder ('SouthTray-' + $version + '-catalog.cat')
-    if (Test-Path -LiteralPath $catTmp) { Remove-Item -LiteralPath $catTmp -Recurse -Force }
+    $catTmp = Join-Path $stage 'SouthTray.cat'
     [void](New-FileCatalog -Path $dir -CatalogFilePath $catTmp -CatalogVersion 2.0)
     $cat = Join-Path $dir 'SouthTray.cat'
     Move-Item -LiteralPath $catTmp -Destination $cat
@@ -292,39 +343,19 @@ if ($cert) {
     Write-Host 'catalog SouthTray.cat: valid for every file of the release'
 }
 
-# ---- the zip: built next to the old one first, then swapped in. A release of this version with other bytes stays.
-$staged = $zip + '.new'
-if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Force }
-Compress-Archive -Path (Join-Path $dir '*') -DestinationPath ($staged + '.zip')
-Move-Item -LiteralPath ($staged + '.zip') -Destination $staged
-if ($Release -and (Test-Path -LiteralPath $zip)) {
-    # a zip holds time stamps: compare what is inside, file by file
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    function Get-ZipHashes([string]$file) {
-        $a = [IO.Compression.ZipFile]::OpenRead($file); $r = @{}
-        try { foreach ($e in $a.Entries) { $s = $e.Open(); try { $r[$e.FullName] = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($s)) } finally { $s.Dispose() } } } finally { $a.Dispose() }
-        return $r
-    }
-    $old = Get-ZipHashes $zip; $new = Get-ZipHashes $staged
-    $same = $old.Count -eq $new.Count -and -not ($new.Keys | Where-Object { $old[$_] -ne $new[$_] })
-    if (-not $same -and -not $Force) {
-        Remove-Item -LiteralPath $staged -Force
-        throw ('dist\SouthTray-' + $version + '.zip exists with other files. A release is never replaced under the same version: raise AppInfo.Version in Shared.cs (or -Force).')
-    }
-}
-Move-Item -LiteralPath $staged -Destination $zip -Force
-Write-Host ('zip    ' + $zip + '   (' + [math]::Round((Get-Item -LiteralPath $zip).Length / 1KB) + ' KB)')
-
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[IO.Compression.ZipFile]::CreateFromDirectory($dir, $zip)
 if (-not $Release) {
-    Write-Host 'Developer build: dist\SouthTray-<version>\ for Install-SouthTrayDev.ps1 and Start-SouthTrayDev.ps1; the -dev.zip installs only with Install-SouthTray.ps1 -Zip.'
-    exit 0
+    Complete-DeveloperBuild
+    if (-not $cert) { Write-Host 'Unsigned developer ZIP. Use Start-SouthTrayDev.ps1 for local testing.' }
+    return
 }
 
 # ---- release: the installer, signed, next to the zip; the hashes and the commit
-$installer = Join-Path $OutputFolder 'Install-SouthTray.ps1'
+$installer = Join-Path $stage 'Install-SouthTray.ps1'
 Copy-Item -LiteralPath $installerSource -Destination $installer -Force
 Set-Signature $installer
-$sums = Join-Path $OutputFolder ('SouthTray-' + $version + '.sha256.txt')
+$sums = Join-Path $stage ('SouthTray-' + $version + '.sha256.txt')
 $lines = @(
     ('SouthTray ' + $version + ', built from commit ' + $commit + ' on ' + (Get-Date -Format 'yyyy-MM-dd HH:mm') + ', signed by ' + $pinned),
     ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash + '  ' + (Split-Path -Leaf $zip)),
@@ -332,6 +363,5 @@ $lines = @(
 )
 foreach ($f in $exe, $admin) { $lines += ((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash + '  ' + (Split-Path -Leaf $f) + ' (in the zip)') }
 [IO.File]::WriteAllLines($sums, [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))
-Write-Host ('setup  ' + $installer + ' (signed)')
-Write-Host ('hashes ' + $sums)
-Write-Host 'For another PC: the zip and Install-SouthTray.ps1 together; publish the .sha256.txt with them.'
+[IO.Directory]::Move($stage, $releaseFolder)
+Write-Host ('Verified release files in ' + $releaseFolder)

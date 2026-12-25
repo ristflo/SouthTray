@@ -3,7 +3,7 @@
      asInvoker: it is started with administrator rights by SouthTray (UAC) or by the reset task (highest rights), and does
      not ask for them itself. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.12.0.0" name="SouthTray.Admin" type="win32"/>
+  <assemblyIdentity version="1.13.0.0" name="SouthTray.Admin" type="win32"/>
   <description>SouthTray helper: restarts the NordVPN service, sets up its task, installs OpenVPN</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
     <security>

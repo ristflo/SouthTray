@@ -13,8 +13,10 @@ settings.txt
 settings.txt.new
 bypass-networks.txt
 bypass-networks.txt.new
+bypass-networks.txt.*.new
+bypass-networks.txt.*.bak
 SouthTray.log*
-openvpn/
+/openvpn/
 nordvpn-load-*.txt
 southtray-dump*.txt
 install-record.txt

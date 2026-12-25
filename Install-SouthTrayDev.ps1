@@ -4,7 +4,7 @@
 
 .DESCRIPTION
     1. Takes SouthTray.exe and SouthTray-admin.exe from dist\SouthTray-<version>\, the same files the release zip
-       carries. If they are missing or older than the sources, Build-SouthTrayPortable.ps1 builds them first.
+       carries. If the build is missing or the input or output hashes have changed, Build-SouthTrayPortable.ps1 builds them first.
        Copies both into %LOCALAPPDATA%\WindowsOptimization\SouthTray. Normal rights.
     2. Sets up the way back for a stuck VPN (asks for administrator rights once): SouthTray-admin.exe copies itself
        to C:\Program Files\WindowsOptimization and registers the task "\WindowsOptimization\Reset NordVPN
@@ -51,16 +51,13 @@ $sid      = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $record   = Join-Path $home_ 'install-record.txt'      # how the NordVPN app's autostart was before, and what this script set
 $session  = (Get-Process -Id $PID).SessionId
 
-# the release files; built first when missing or older than any source
+. (Join-Path $PSScriptRoot 'tools\BuildInputs.ps1')
 function Get-Build {
-    $built = @('SouthTray.exe', 'SouthTray-admin.exe' | ForEach-Object { Get-Item -LiteralPath (Join-Path $dist $_) -ErrorAction SilentlyContinue })
-    $sources = @(Get-ChildItem -LiteralPath $PSScriptRoot -File | Where-Object { $_.Name -match '\.(cs|rsp|manifest|ico)$' -or $_.Name -eq 'Build-SouthTrayPortable.ps1' })     # every .cs: the response files compile Analysis.cs too
-    $newest = ($sources | Measure-Object -Property LastWriteTimeUtc -Maximum).Maximum
-    if ($built.Count -lt 2 -or ($built | Where-Object { $_.LastWriteTimeUtc -lt $newest })) {
+    if (-not (Test-SouthTrayBuild $PSScriptRoot $dist)) {
         Write-Host ('  building (dist\SouthTray-' + $version + ' is missing or older than the sources)')
         & (Join-Path $PSScriptRoot 'Build-SouthTrayPortable.ps1') | ForEach-Object { Write-Host ('  ' + $_) }
     }
-    foreach ($f in 'SouthTray.exe', 'SouthTray-admin.exe') { if (-not (Test-Path -LiteralPath (Join-Path $dist $f))) { throw ('Not built: ' + (Join-Path $dist $f)) } }
+    if (-not (Test-SouthTrayBuild $PSScriptRoot $dist)) { throw 'Incomplete developer build.' }
 }
 
 # Starts SouthTray-admin.exe with administrator rights (one UAC prompt) and shows what it wrote to its log
@@ -80,16 +77,38 @@ function Invoke-Admin([string]$helper, [string]$arguments) {
 }
 # the same bytes Task Manager > Startup apps writes: 03 = switched off (followed by the time), 02 = on
 function Get-Approved { $v = (Get-ItemProperty -Path $approved -Name 'NordVPN' -ErrorAction SilentlyContinue).NordVPN; if ($v) { return ([BitConverter]::ToString([byte[]]$v)) } else { return 'none' } }
-function Read-Record { $r = @{}; if (Test-Path -LiteralPath $record) { foreach ($l in Get-Content -LiteralPath $record) { $i = $l.IndexOf('='); if ($i -gt 0) { $r[$l.Substring(0, $i)] = $l.Substring($i + 1) } } }; return $r }
+function Read-Record {
+    if (-not (Test-Path -LiteralPath $record)) { return @{} }
+    # Older installers joined both fields with a space instead of a newline.
+    $text = [IO.File]::ReadAllText($record).Trim()
+    $binary = '[0-9A-F]{2}(?:-[0-9A-F]{2})*'
+    if ($text -notmatch "^nordvpn_autostart_before=(none|$binary)\s+nordvpn_autostart_set=($binary)$") {
+        throw "Cannot read autostart recovery record. Preserve $record and review it before retrying."
+    }
+    return @{ nordvpn_autostart_before = $Matches[1]; nordvpn_autostart_set = $Matches[2] }
+}
+function Write-Record([string]$before, [string]$applied) {
+    $lines = [string[]]@(
+        ('nordvpn_autostart_before=' + $before)
+        ('nordvpn_autostart_set=' + $applied)
+    )
+    [IO.File]::WriteAllLines(($record + '.new'), $lines)
+    if (Test-Path -LiteralPath $record) { [IO.File]::Replace(($record + '.new'), $record, [NullString]::Value) }
+    else { [IO.File]::Move(($record + '.new'), $record) }
+}
 function Set-NordVpnAutostartOff {
     if (-not (Get-ItemProperty -Path $runKey -Name 'NordVPN' -ErrorAction SilentlyContinue)) { return 'the NordVPN app has no autostart entry' }
     $r = Read-Record
+    if ($r.ContainsKey('nordvpn_autostart_set') -and (Get-Approved) -ne $r['nordvpn_autostart_set']) {
+        return 'NordVPN autostart changed since installation. Preserving the new choice.'
+    }
     $before = if ($r.ContainsKey('nordvpn_autostart_before')) { $r['nordvpn_autostart_before'] } else { Get-Approved }     # the first install counts
     if (-not (Test-Path $approved)) { New-Item -Path $approved -Force | Out-Null }
     [byte[]]$bytes = @(3, 0, 0, 0) + [BitConverter]::GetBytes([DateTime]::UtcNow.ToFileTimeUtc())
-    Set-ItemProperty -Path $approved -Name 'NordVPN' -Value $bytes -Type Binary
     [void][IO.Directory]::CreateDirectory($home_)
-    [IO.File]::WriteAllLines($record, [string[]]@('nordvpn_autostart_before=' + $before, 'nordvpn_autostart_set=' + (Get-Approved)))
+    Write-Record $before ([BitConverter]::ToString($bytes))
+    Set-ItemProperty -Path $approved -Name 'NordVPN' -Value $bytes -Type Binary
+    if ((Get-Approved) -ne [BitConverter]::ToString($bytes)) { throw 'NordVPN autostart change could not be verified.' }
     return 'autostart of the NordVPN app switched off (how it was before is recorded)'
 }
 # back to how it was before - only if it still has the value this script set (someone may have changed it since)
@@ -98,8 +117,9 @@ function Restore-NordVpnAutostart {
     if (-not $r.ContainsKey('nordvpn_autostart_set')) { return 'autostart of the NordVPN app: left as it is (this script did not change it)' }
     if ((Get-Approved) -ne $r['nordvpn_autostart_set']) { return 'autostart of the NordVPN app: left as it is (changed since this script switched it off)' }
     $before = $r['nordvpn_autostart_before']
-    if ($before -eq 'none') { Remove-ItemProperty -Path $approved -Name 'NordVPN' -ErrorAction SilentlyContinue }
+    if ($before -eq 'none') { Remove-ItemProperty -Path $approved -Name 'NordVPN' -ErrorAction Stop }
     else { Set-ItemProperty -Path $approved -Name 'NordVPN' -Value ([byte[]]($before.Split('-') | ForEach-Object { [Convert]::ToByte($_, 16) })) -Type Binary }
+    if ((Get-Approved) -ne $before) { throw 'NordVPN autostart restoration could not be verified.' }
     return 'autostart of the NordVPN app as it was before'
 }
 # only this copy, in this sign-in
@@ -124,6 +144,7 @@ if ($Uninstall) {
         if ($script:helperCode -eq 7) { Write-Host '  NordVPN''s settings could not all be given back now (only while its VPN is off): disconnect and run -Uninstall again.' -ForegroundColor Yellow }
     }
     # only what this script put there; the data with -RemoveData (OpenVPN files never while an openvpn of this copy runs)
+    if ($rc) { exit $rc }
     $live = (Test-Path -LiteralPath (Join-Path $home_ 'openvpn\session.dat')) -and (Get-Process -Name 'openvpn' -ErrorAction SilentlyContinue)
     if (Test-Path -LiteralPath $home_) {
         $files = @('SouthTray.exe', 'SouthTray-admin.exe', 'bypass-networks-default.txt')
@@ -146,9 +167,8 @@ Get-Build
 
 # 1. copy the release files; into temporary names first, so that a failed copy does not take away a working tool
 [void][IO.Directory]::CreateDirectory($home_)
-foreach ($f in 'SouthTray.exe', 'SouthTray-admin.exe', 'bypass-networks-default.txt') { Copy-Item -LiteralPath (Join-Path $dist $f) -Destination (Join-Path $home_ ($f + '.new')) -Force }
 Stop-SouthTray
-foreach ($f in 'SouthTray.exe', 'SouthTray-admin.exe', 'bypass-networks-default.txt') { Move-Item -LiteralPath (Join-Path $home_ ($f + '.new')) -Destination (Join-Path $home_ $f) -Force }
+Copy-SouthTrayBuild $dist $home_
 Write-Host ('  installed       ' + $exe + '   (' + (Get-Item -LiteralPath $exe).VersionInfo.FileVersion + ', SHA-256 ' + (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.Substring(0, 16) + '...)')
 
 # the installation from before the new name: SouthTray takes over its settings at its first start (TakeOver); its record of the

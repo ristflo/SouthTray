@@ -20,85 +20,6 @@ using System.Windows.Forms;
 
 namespace SouthTray
 {
-    // one process as the snapshot shows it
-    sealed class ProcSample
-    {
-        public int Pid, Parent; public string Name = ""; public long Create;     // creation time: a process id can be used again
-        public long Cpu;                                                    // user + kernel time, 100 ns
-        public long WorkingSet, Private; public int Handles, Threads;
-        public long ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes;
-    }
-
-    static class ProcSnapshot
-    {
-        [DllImport("ntdll.dll")] static extern int NtQuerySystemInformation(int infoClass, IntPtr buffer, int size, out int needed);
-        static IntPtr buffer = IntPtr.Zero;
-        static int size;
-        static readonly object gate = new object();     // the buffer is shared: one snapshot (call and parse) at a time
-
-        // all processes, and the busy time of all processors together (100 ns)
-        public static List<ProcSample> Take(out long allCpu)
-        {
-            lock (gate) return TakeLocked(out allCpu);
-        }
-        static List<ProcSample> TakeLocked(out long allCpu)
-        {
-            allCpu = 0;
-            if (buffer == IntPtr.Zero) { size = 1 << 20; buffer = Marshal.AllocHGlobal(size); }
-            int needed, rc;
-            while ((rc = NtQuerySystemInformation(5, buffer, size, out needed)) == unchecked((int)0xC0000004))     // STATUS_INFO_LENGTH_MISMATCH
-            {
-                Marshal.FreeHGlobal(buffer);
-                size = Math.Max(size * 2, needed + 65536); buffer = Marshal.AllocHGlobal(size);
-            }
-            if (rc != 0) throw new Exception("process snapshot failed (0x" + rc.ToString("x8") + ")");
-            // SYSTEM_PROCESS_INFORMATION; the offsets after ImageName depend on the pointer size
-            bool x64 = IntPtr.Size == 8;
-            int oName = 56, oPid = x64 ? 80 : 68, oParent = x64 ? 88 : 72, oHandles = x64 ? 96 : 76, oWs = x64 ? 144 : 104, oPrivate = x64 ? 200 : 132, oIo = x64 ? 208 : 136;
-            List<ProcSample> r = new List<ProcSample>();
-            long offset = 0;
-            while (true)
-            {
-                IntPtr p = new IntPtr(buffer.ToInt64() + offset);
-                ProcSample s = new ProcSample();
-                s.Threads = Marshal.ReadInt32(p, 4);
-                s.Create = Marshal.ReadInt64(p, 32);
-                s.Cpu = Marshal.ReadInt64(p, 40) + Marshal.ReadInt64(p, 48);
-                int nameLen = Marshal.ReadInt16(p, oName);
-                IntPtr namePtr = Marshal.ReadIntPtr(p, oName + (x64 ? 8 : 4));
-                s.Name = nameLen > 0 && namePtr != IntPtr.Zero ? Marshal.PtrToStringUni(namePtr, nameLen / 2) : "";
-                s.Pid = (int)Marshal.ReadIntPtr(p, oPid).ToInt64();
-                s.Parent = (int)Marshal.ReadIntPtr(p, oParent).ToInt64();
-                s.Handles = Marshal.ReadInt32(p, oHandles);
-                s.WorkingSet = Marshal.ReadIntPtr(p, oWs).ToInt64();
-                s.Private = Marshal.ReadIntPtr(p, oPrivate).ToInt64();
-                s.ReadOps = Marshal.ReadInt64(p, oIo); s.WriteOps = Marshal.ReadInt64(p, oIo + 8); s.OtherOps = Marshal.ReadInt64(p, oIo + 16);
-                s.ReadBytes = Marshal.ReadInt64(p, oIo + 24); s.WriteBytes = Marshal.ReadInt64(p, oIo + 32); s.OtherBytes = Marshal.ReadInt64(p, oIo + 40);
-                if (s.Pid != 0) r.Add(s);
-                int next = Marshal.ReadInt32(p, 0);
-                if (next == 0) break;
-                if (next < 0 || offset + next + 256 > size) throw new Exception("process snapshot not readable (record outside the buffer)");
-                offset += next;
-            }
-            // the whole PC: busy time of all processors from Windows' own counter (kernel time includes idle time). Summing
-            // the processes would lose the time of every process that ended between two samples.
-            long idle, kernel, user;
-            if (GetSystemTimes(out idle, out kernel, out user)) allCpu = kernel + user - idle;
-            return r;
-        }
-        [DllImport("kernel32.dll")] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
-    }
-
-    // one process over the measurement: its values when it was first seen, and now
-    sealed class Measured
-    {
-        public string Key = "", Name = "", Service = "";
-        public int Pid; public bool Ended;
-        public DateTime FirstSeen, LastSeen;
-        public ProcSample First, Last;
-        public double CpuNow;                                               // % of the whole PC in the last interval
-    }
-
     // a list that draws into a buffer first: no flicker when its values change
     sealed class BufferedListView : ListView
     {
@@ -155,6 +76,10 @@ namespace SouthTray
         readonly Dictionary<string, Measured> procs = new Dictionary<string, Measured>();
         Dictionary<int, string> services = new Dictionary<int, string>();
         DateTime start, lastSample, lastFolders = DateTime.MinValue;
+        readonly System.Diagnostics.Stopwatch measurement = new System.Diagnostics.Stopwatch();
+        double sampleSeconds, firstSeconds;
+        int gaps, samples;
+        string summary = "";
         long allCpuFirst, allCpuPrev, allCpuLast;
         double pcNow;
         readonly int cores = Environment.ProcessorCount;
@@ -255,6 +180,9 @@ namespace SouthTray
             procs.Clear(); events.Clear(); warnings.Clear(); finishedText = "";
             foreach (Folder f in folders) { f.Size0 = -1; f.Size = 0; f.Files = 0; f.Changed = 0; f.Partial = false; }
             start = DateTime.Now; lastSample = start; lastFolders = DateTime.MinValue;
+            measurement.Restart();
+            sampleSeconds = firstSeconds = gaps = samples = 0;
+            summary = "";
             allCpuFirst = allCpuPrev = allCpuLast = 0; pcNow = 0; fitted = false;
             stateFirst = null; stateLast = null; netLast = ""; busyLast = ""; serviceLast = 0;
             // what skews a measurement from the start
@@ -262,8 +190,7 @@ namespace SouthTray
             if (Environment.TickCount >= 0 && Environment.TickCount < 10 * 60000) Warn("Windows started less than 10 minutes ago: its own start-up work still competes with everything else.");
             // the first values at once (some 50 ms): processes, services, NordVPN's state - the folders, which can take long,
             // follow in the background. The measurement starts with this first sample.
-            SampleData d = Gather(false, start);
-            if (d.Error == null) start = d.When;
+            SampleData d = Gather();
             running = true;
             Apply(d);
             timer.Interval = FirstSample;
@@ -275,8 +202,9 @@ namespace SouthTray
         {
             if (!running) return;
             running = false; timer.Stop();
+            measurement.Stop();
             if (Seconds < 300) Warn("Short measurement (" + Math.Round(Seconds / 60.0, 1).ToString(CultureInfo.InvariantCulture) + " min): the per-hour values are rough.");
-            finishedText = (timedOut ? "Finished after " : "Stopped after ") + Elapsed() + " at " + lastSample.ToString("HH:mm:ss") + ".";
+            finishedText = (timedOut ? "Finished after " : "Stopped after ") + Elapsed() + " at " + DateTime.Now.ToString("HH:mm:ss") + ".";
             if (timedOut) { string f = SaveReport(false); if (f.Length > 0) finishedText += " Report saved: " + f; }
             Fill();
         }
@@ -288,7 +216,7 @@ namespace SouthTray
             {
                 string stem = Path.Combine(home, "nordvpn-load-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + (shared ? "-shared" : "")), file = stem + ".txt";
                 for (int n = 2; File.Exists(file); n++) file = stem + "-" + n + ".txt";
-                File.WriteAllText(file, shared ? Redact.Text(Report()) : Report(), new UTF8Encoding(false));
+                File.WriteAllText(file, Report(shared), new UTF8Encoding(false));
                 return file;
             }
             catch (Exception ex) { MessageBox.Show(this, ex.Message, "SouthTray"); return ""; }
@@ -297,69 +225,72 @@ namespace SouthTray
         // what one sample collects; taken on a worker thread, applied on the window's thread
         sealed class SampleData
         {
-            public DateTime When; public List<ProcSample> All; public long AllCpu; public string Error;
+            public DateTime When; public List<ProcessSample> All; public long AllCpu; public string Error;
+            public double Seconds; public string Summary;
             public Dictionary<int, string> Services;
             public List<string> State; public string Net = ""; public int ServicePid;
         }
-        SampleData Gather(bool background, DateTime since)
+        SampleData Gather()
         {
             SampleData d = new SampleData();
             try
             {
-                d.All = ProcSnapshot.Take(out d.AllCpu);
+                d.All = ProcessSnapshot.Take(out d.AllCpu);
                 d.When = DateTime.Now;
+                d.Seconds = measurement.Elapsed.TotalSeconds;
                 d.Services = ServicePids();
                 d.ServicePid = ServiceApi.ServicePid("nordvpn-service");
-                NetState n = Nord.GetState();
-                bool ovpn = OpenVpn.Connected;
-                d.Net = (n.Vpn ? "VPN connected (NordVPN app, " + (n.Tap ? "OpenVPN" : "NordLynx") + ")" : ovpn ? "VPN connected (OpenVPN client)" : "VPN not connected") + ", Meshnet " + (n.Mesh ? "on" : "off");
-                d.State = NordState(cfg, n, ovpn);
+                NetState n = Tray.ReadState();
+                bool ovpn = n.OpenVpnTunnelUp;
+                d.Net = (n.NordTunnelUp ? "Tunnel up (NordVPN app, " + (n.Tap ? "OpenVPN" : "NordLynx") + ")" : ovpn ? "Tunnel up (OpenVPN client)" : "VPN not connected") + ", IPv4 route " + n.Route + ", Meshnet " + (n.Mesh ? "on" : "off");
+                d.State = NordState(cfg, n, ovpn, d.ServicePid, out d.Summary);
             }
             catch (Exception ex) { d.Error = ex.Message; }
             return d;
         }
 
         // NordVPN's parts as they are: what runs, what is switched off - and what SouthTray keeps off
-        static List<string> NordState(Settings cfg, NetState n, bool ovpn)
+        static List<string> NordState(Settings cfg, NetState n, bool ovpn, int servicePid, out string status)
         {
             List<string> r = new List<string>();
             bool win; DateTime st;
             bool app = Nord.AppRunning(out win, out st);
             Extra off = cfg != null ? cfg.KeepOff : Extra.None;
             string tp, upd;
-            NordExtras.ServiceOn(NordExtras.TpService, out tp); NordExtras.ServiceOn(NordExtras.Updater, out upd);
-            List<string> tpOn = NordExtras.SwitchesOn(Extra.ThreatProtection), dwOn = NordExtras.SwitchesOn(Extra.DarkWebMonitor);
+            bool? threatRunning, updaterRunning;
+            NordExtras.ServiceOn(NordExtras.TpService, out tp, out threatRunning);
+            NordExtras.ServiceOn(NordExtras.Updater, out upd, out updaterRunning);
+            string tpProblem, dwProblem;
+            List<string> tpOn = NordExtras.SwitchesOn(Extra.ThreatProtection, out tpProblem);
+            List<string> dwOn = NordExtras.SwitchesOn(Extra.DarkWebMonitor, out dwProblem);
+            int consent = NordExtras.Consent;
+            List<string> active = new List<string>(), inactive = new List<string>(), unknown = new List<string>();
+            Action<string, bool?> add = delegate(string name, bool? value) {
+                (value == null ? unknown : value.Value ? active : inactive).Add(name);
+            };
+            add("app", app);
+            add("service", servicePid > 0 ? true : (bool?)null);
+            add("VPN tunnel", n.NordTunnelUp || ovpn);
+            add("Meshnet", n.Mesh);
+            add("Threat Protection", threatRunning == true || tpOn.Count > 0 ? true : tpProblem.Length > 0 ? null : threatRunning);
+            add("Dark Web Monitor", dwProblem.Length > 0 ? (bool?)null : dwOn.Count > 0);
+            add("updater", updaterRunning);
+            add("analytics consent", consent < 1 || consent > 4 ? (bool?)null : consent == 2 || consent == 3);
+            status = "Active: " + string.Join(", ", active) + "   Off: " + string.Join(", ", inactive)
+                + (unknown.Count > 0 ? "   Unknown: " + string.Join(", ", unknown) : "");
             r.Add("NordVPN app: " + (app ? (win ? "running, window open" : "running in the tray (no window)") : "not running"));
-            r.Add("NordVPN service: " + (ServiceApi.ServicePid("nordvpn-service") > 0 ? "running" : "not running"));
-            r.Add("VPN: " + (n.Vpn ? "connected (NordVPN app, " + (n.Tap ? "OpenVPN" : "NordLynx") + ")" : ovpn ? "connected (OpenVPN client)" : "not connected") + ";  Meshnet: " + (n.Mesh ? "on" : "off") +
+            r.Add("NordVPN service: " + (servicePid > 0 ? "running" : "not running or unknown"));
+            r.Add("VPN: " + (n.NordTunnelUp ? "tunnel up (NordVPN app, " + (n.Tap ? "OpenVPN" : "NordLynx") + ")" : ovpn ? "tunnel up (OpenVPN client)" : "not connected") + "; IPv4 route " + n.Route + ";  Meshnet: " + (n.Mesh ? "on" : "off") +
                   (cfg != null ? ";  SouthTray connects with " + (cfg.OpenVpnMode ? "OpenVPN" : "the NordVPN app") : ""));
-            r.Add("Threat Protection: service " + tp + "; switches on: " + (tpOn.Count == 0 ? "none" : string.Join(", ", tpOn.ToArray())) + Kept(cfg, off, Extra.ThreatProtection));
-            r.Add("Dark Web Monitor: " + (dwOn.Count == 0 ? "off" : "on (" + string.Join(", ", dwOn.ToArray()) + ")") + Kept(cfg, off, Extra.DarkWebMonitor));
+            r.Add("Threat Protection: service " + tp + "; switches on: " + (tpProblem.Length > 0 ? "unknown" : tpOn.Count == 0 ? "none" : string.Join(", ", tpOn.ToArray())) + Kept(cfg, off, Extra.ThreatProtection));
+            r.Add("Dark Web Monitor: " + (dwProblem.Length > 0 ? "unknown" : dwOn.Count == 0 ? "off" : "on (" + string.Join(", ", dwOn.ToArray()) + ")") + Kept(cfg, off, Extra.DarkWebMonitor));
             r.Add("NordVPN's updater: service " + upd + Kept(cfg, off, Extra.Updater));
-            r.Add("Analytics: data consent " + NordExtras.ConsentName(NordExtras.Consent) + Kept(cfg, off, Extra.Analytics));
+            r.Add("Analytics: data consent " + NordExtras.ConsentName(consent) + Kept(cfg, off, Extra.Analytics));
             r.Add("Protocol: NordVPN app " + (NordExtras.ConnectionProtocol.Length > 0 ? NordExtras.ConnectionProtocol : "unknown") +
-                  (cfg != null ? " (chosen in SouthTray: " + NordExtras.ProtocolName(cfg.NordProtocol) + "), OpenVPN client " + (cfg.OvpnTcp ? "TCP" : "UDP") : ""));
+                  (cfg != null ? " (chosen in SouthTray: " + NordExtras.ProtocolName(cfg.NordProtocol) + "), OpenVPN client " + (cfg.OpenVpnTcp ? "TCP" : "UDP") : ""));
             return r;
         }
         static string Kept(Settings cfg, Extra off, Extra e) { return cfg == null ? "" : (off & e) != 0 ? "  - SouthTray keeps it off" : "  - may run (ticked in SouthTray)"; }
-        // the active and the switched-off parts in one line
-        static string Summary(List<string> state)
-        {
-            if (state == null) return "";
-            List<string> on = new List<string>(), offl = new List<string>();
-            foreach (string l in state)
-            {
-                string name = l.Substring(0, l.IndexOf(':'));
-                if (name == "Protocol") continue;
-                if (name == "VPN") { if (l.Contains("VPN: connected")) on.Add(l.Substring(5, l.IndexOf(';') - 5).Replace("connected ", "VPN ")); else offl.Add("VPN"); if (l.Contains("Meshnet: on")) on.Add("Meshnet"); else offl.Add("Meshnet"); continue; }
-                bool active = name == "NordVPN app" ? !l.Contains("not running") : name == "NordVPN service" ? !l.Contains("not running") :
-                              name == "Threat Protection" ? (l.Contains("running") && !l.Contains("stopped")) || !l.Contains("switches on: none") :
-                              name == "Dark Web Monitor" ? l.Contains(": on") : name == "NordVPN's updater" ? !l.Contains("disabled") && l.Contains("running") :
-                              name == "Analytics" ? !l.Contains("essential only") : false;
-                (active ? on : offl).Add(name);
-            }
-            return "NordVPN now - active: " + (on.Count > 0 ? string.Join(", ", on.ToArray()) : "nothing") + ";   off: " + (offl.Count > 0 ? string.Join(", ", offl.ToArray()) : "nothing");
-        }
 
         // The timer: the next sample in the background, so that the window never waits for it. The folders are measured
         // in a background job of their own (every 30 s): a big folder can take seconds and must not hold up the processes.
@@ -367,6 +298,7 @@ namespace SouthTray
         {
             timer.Interval = Interval;
             if (!running) return;
+            if (sampling && Duration > 0 && measurement.Elapsed.TotalSeconds >= Duration) { gaps++; Finish(true); return; }
             int gen = generation;
             DateTime since = start;
             if (!sampling)
@@ -374,7 +306,7 @@ namespace SouthTray
                 sampling = true;
                 System.Threading.ThreadPool.QueueUserWorkItem(delegate
                 {
-                    SampleData d = Gather(true, since);
+                    SampleData d = Gather();
                     try { BeginInvoke((MethodInvoker)delegate { sampling = false; if (gen == generation && running && !IsDisposed) Apply(d); }); }
                     catch { sampling = false; }             // the window is gone
                 });
@@ -405,37 +337,47 @@ namespace SouthTray
             lastFolders = DateTime.Now;
             SetText(lblFolders, FolderText());
         }
-        public void SampleNow() { Apply(Gather(false, start)); }        // for "--render-analysis"
+        public void SampleNow() { Apply(Gather()); }        // for "--render-analysis"
 
         void Apply(SampleData d)
         {
-            if (d.Error != null) { SetText(lblHead, d.Error); return; }
+            if (d.Error != null)
+            {
+                gaps++;
+                Warn("Some samples failed. Rates span the available observations.");
+                SetText(lblHead, d.Error);
+                if (running && Duration > 0 && measurement.Elapsed.TotalSeconds >= Duration) Finish(true);
+                return;
+            }
+            summary = d.Summary;
             DateTime now = d.When;
             if (d.Services != null) services = d.Services;
-            bool first = allCpuFirst == 0;
+            bool first = samples++ == 0;
+            if (first) firstSeconds = d.Seconds;
             if (first) { allCpuFirst = d.AllCpu; allCpuPrev = d.AllCpu; }
-            double interval = first ? 0 : (now - lastSample).TotalSeconds;
+            double interval = first ? 0 : d.Seconds - sampleSeconds;
+            sampleSeconds = d.Seconds;
             pcNow = interval > 0 ? Percent(d.AllCpu - allCpuPrev, interval) : 0;
             allCpuPrev = d.AllCpu; allCpuLast = d.AllCpu;
             HashSet<string> seen = new HashSet<string>();
             int me = System.Diagnostics.Process.GetCurrentProcess().Id;
             // NordVPN-related by name, and the processes these started (and theirs): a child is younger than its parent
-            Dictionary<int, ProcSample> byPid = new Dictionary<int, ProcSample>();
-            foreach (ProcSample s in d.All) byPid[s.Pid] = s;
+            Dictionary<int, ProcessSample> byPid = new Dictionary<int, ProcessSample>();
+            foreach (ProcessSample s in d.All) byPid[s.Pid] = s;
             Dictionary<int, string> childOf = new Dictionary<int, string>();
             HashSet<int> related = new HashSet<int>();
-            foreach (ProcSample s in d.All) if (Related.IsMatch(s.Name)) related.Add(s.Pid);
+            foreach (ProcessSample s in d.All) if (Related.IsMatch(s.Name) || procs.ContainsKey(s.Pid + ":" + s.Create)) related.Add(s.Pid);
             for (bool more = true; more; )
             {
                 more = false;
-                foreach (ProcSample s in d.All)
+                foreach (ProcessSample s in d.All)
                 {
-                    ProcSample parent;
+                    ProcessSample parent;
                     if (related.Contains(s.Pid) || !related.Contains(s.Parent) || !byPid.TryGetValue(s.Parent, out parent) || s.Create < parent.Create) continue;
                     related.Add(s.Pid); childOf[s.Pid] = parent.Name; more = true;
                 }
             }
-            foreach (ProcSample s in d.All)
+            foreach (ProcessSample s in d.All)
             {
                 if (!related.Contains(s.Pid)) continue;
                 string key = s.Pid + ":" + s.Create;
@@ -444,13 +386,15 @@ namespace SouthTray
                 if (!procs.TryGetValue(key, out m))
                 {
                     m = new Measured(); m.Key = key; m.Pid = s.Pid; m.Name = s.Name; m.First = s; m.Last = s; m.FirstSeen = now;
+                    if (!first && s.Create >= lastSample.ToFileTimeUtc() && s.Create <= now.ToFileTimeUtc())
+                        m.First = m.Last = new ProcessSample();
                     procs[key] = m;
                     if (!first && childOf.ContainsKey(s.Pid) == false) Event(s.Name + " started");
                 }
                 m.CpuNow = interval > 0 ? Percent(s.Cpu - m.Last.Cpu, interval) : 0;
                 m.Last = s; m.LastSeen = now; m.Ended = false;
                 string svc, parentName;
-                m.Service = services.TryGetValue(s.Pid, out svc) ? svc : s.Pid == me ? "(this SouthTray)" : childOf.TryGetValue(s.Pid, out parentName) ? "(started by " + parentName + ")" : "";
+                m.Service = services.TryGetValue(s.Pid, out svc) ? svc : s.Pid == me ? "(this SouthTray)" : childOf.TryGetValue(s.Pid, out parentName) ? "(started by " + parentName + ")" : m.Service ?? "";
             }
             foreach (Measured m in procs.Values)
                 if (!seen.Contains(m.Key) && !m.Ended) { m.Ended = true; m.CpuNow = 0; if (!m.Service.StartsWith("(started by")) Event(m.Name + " ended"); }
@@ -469,15 +413,15 @@ namespace SouthTray
             busyLast = busy;
 
             Fill();
-            if (running && Duration > 0 && Seconds >= Duration) Finish(true);
+            if (running && Duration > 0 && measurement.Elapsed.TotalSeconds >= Duration) Finish(true);
         }
 
         double Percent(long cpu100ns, double seconds) { return seconds <= 0 ? 0 : cpu100ns / 1e7 / seconds / cores * 100.0; }
-        double Hours { get { return Math.Max((lastSample - start).TotalHours, 1e-9); } }
-        double Seconds { get { return (lastSample - start).TotalSeconds; } }
+        double Hours { get { return Math.Max(Seconds / 3600, 1e-9); } }
+        double Seconds { get { return sampleSeconds - firstSeconds; } }
         string Elapsed()
         {
-            TimeSpan t = lastSample - start; if (t < TimeSpan.Zero) t = TimeSpan.Zero;
+            TimeSpan t = measurement.Elapsed;
             return (t.TotalHours >= 1 ? ((int)t.TotalHours) + " h " : "") + t.Minutes + " min " + t.Seconds + " s";
         }
 
@@ -556,7 +500,7 @@ namespace SouthTray
         // ---- the numbers of one process, as text for the table and the report
         string[] Row(Measured m)
         {
-            ProcSample a = m.First, b = m.Last;
+            ProcessSample a = m.First, b = m.Last;
             double h = Hours;
             long ops = (b.ReadOps - a.ReadOps) + (b.WriteOps - a.WriteOps) + (b.OtherOps - a.OtherOps);
             return new string[] {
@@ -578,7 +522,7 @@ namespace SouthTray
         // the value a column sorts by
         double SortValue(Measured m, int col)
         {
-            ProcSample a = m.First, b = m.Last;
+            ProcessSample a = m.First, b = m.Last;
             switch (col)
             {
                 case 1: return m.Pid;
@@ -616,7 +560,7 @@ namespace SouthTray
             double h = Hours; long cpu = 0, ops = 0, rd = 0, wr = 0, ot = 0, ws = 0, pr = 0; int handles = 0; double now = 0;
             foreach (Measured m in procs.Values)
             {
-                ProcSample a = m.First, b = m.Last;
+                ProcessSample a = m.First, b = m.Last;
                 cpu += b.Cpu - a.Cpu; ops += (b.ReadOps - a.ReadOps) + (b.WriteOps - a.WriteOps) + (b.OtherOps - a.OtherOps);
                 rd += b.ReadBytes - a.ReadBytes; wr += b.WriteBytes - a.WriteBytes; ot += b.OtherBytes - a.OtherBytes; now += m.CpuNow;
                 if (!m.Ended) { ws += b.WorkingSet; pr += b.Private; handles += b.Handles; }
@@ -636,7 +580,7 @@ namespace SouthTray
             else first = "Measured from " + start.ToString("HH:mm:ss") + " for " + Elapsed() + ".";
             if (finishedText.Length > 0) first += "   " + finishedText;
             return first + "   Whole PC: " + F2(Percent(allCpuLast - allCpuFirst, Seconds)) + " % CPU on average, " + F2(pcNow) + " % in the last interval.\n" +
-                   Summary(stateLast) + "\n" +
+                   summary + "\n" +
                    "Processes that start meanwhile are counted from the moment they appear; ended ones keep what they used. While this window is open, SouthTray does not close the NordVPN app.";
         }
         string WarnText()
@@ -726,13 +670,18 @@ namespace SouthTray
         }
 
         // the report: NordVPN's parts, what may skew it, the table and the folders
-        public string Report()
+        public string Report(bool shared = false)
         {
             StringBuilder b = new StringBuilder();
-            b.Append("NordVPN load, measured by SouthTray ").Append(AppInfo.Version).Append(" on ").Append(Environment.MachineName).Append(", ").Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")).Append("\r\n");
+            b.Append("NordVPN load, measured by SouthTray ").Append(AppInfo.Version).Append(shared ? "" : " on " + Environment.MachineName).Append(", ").Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")).Append("\r\n");
             b.Append("Measured from ").Append(start.ToString("yyyy-MM-dd HH:mm:ss")).Append(" for ").Append(Elapsed()).Append(running ? " (still running)" : "")
              .Append(", a sample every ").Append(Interval / 1000).Append(" s. Whole PC: ").Append(F2(Percent(allCpuLast - allCpuFirst, Seconds))).Append(" % CPU on average (")
              .Append(cores).Append(" logical processors).\r\n\r\n");
+            b.AppendLine("Valid samples: " + samples + ". Missing samples: " + gaps + ". Rates use the entire observed interval.");
+            if (samples < 2) b.AppendLine("Insufficient observations for rates or averages.");
+            if (shared) b.AppendLine(summary);
+            if (!shared)
+            {
             b.Append("NordVPN at the start:\r\n");
             if (stateFirst != null) foreach (string l in stateFirst) b.Append("  ").Append(l).Append("\r\n");
             if (stateLast != null && stateFirst != null && string.Join("|", stateLast.ToArray()) != string.Join("|", stateFirst.ToArray()))
@@ -740,26 +689,34 @@ namespace SouthTray
                 b.Append("At the end (changed):\r\n");
                 for (int i = 0; i < stateLast.Count; i++) if (i >= stateFirst.Count || stateLast[i] != stateFirst[i]) b.Append("  ").Append(stateLast[i]).Append("\r\n");
             }
+            }
             b.Append("\r\n");
             if (warnings.Count > 0) { b.Append("What may skew the result:\r\n"); foreach (string w in warnings) b.Append("  - ").Append(w).Append("\r\n"); b.Append("\r\n"); }
-            if (events.Count > 0) { b.Append("During the measurement:\r\n"); foreach (string e in events) b.Append("  ").Append(e).Append("\r\n"); b.Append("\r\n"); }
+            if (!shared && events.Count > 0) { b.Append("During the measurement:\r\n"); foreach (string e in events) b.Append("  ").Append(e).Append("\r\n"); b.Append("\r\n"); }
             int[] w2 = { 34, 7, 28, 10, 11, 9, 11, 9, 13, 12, 15, 13, 8 };
             List<string[]> rows = new List<string[]>();
             string[] head = new string[lv.Columns.Count];
             for (int i = 0; i < head.Length; i++) head[i] = lv.Columns[i].Text;
             rows.Add(head);
-            foreach (Measured m in Sorted()) rows.Add(Row(m));
+            foreach (Measured m in Sorted())
+            {
+                string[] row = Row(m);
+                if (shared) { row[0] = Related.IsMatch(m.Name) ? m.Name : "child process"; row[2] = ""; }
+                rows.Add(row);
+            }
             rows.Add(Totals());
+            foreach (string[] row in rows)
+                for (int i = 0; i < row.Length; i++) w2[i] = Math.Max(w2[i], row[i].Length + 1);
             foreach (string[] r in rows)
             {
                 for (int i = 0; i < r.Length; i++)
                 {
-                    string c = r[i].Length > w2[i] - 1 ? r[i].Substring(0, w2[i] - 1) : r[i];
+                    string c = r[i];
                     b.Append(i <= 2 ? c.PadRight(w2[i]) : c.PadLeft(w2[i]));
                 }
                 b.Append("\r\n");
             }
-            b.Append("\r\n").Append(FolderText().Replace("\n", "\r\n")).Append("\r\n\r\n").Append(lblNote.Text).Append("\r\n");
+            if (!shared) b.Append("\r\n").Append(FolderText().Replace("\n", "\r\n")).Append("\r\n\r\n").Append(lblNote.Text).Append("\r\n");
             return b.ToString();
         }
 

@@ -63,9 +63,15 @@ $elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIde
 if (-not $elevated) { Write-Host 'Run this in a PowerShell started as administrator (or start the task, see above). Nothing was changed.' -ForegroundColor Yellow; exit 2 }
 if (-not (Get-Service -Name $service -ErrorAction SilentlyContinue)) { Add-Log ('finished: not done - the service ' + $service + ' does not exist (manual run)'); exit 2 }
 Add-Log ('reset requested (manual run of Reset-NordVpnService.ps1); before: service ' + (Get-Service -Name $service).Status + ', ' + (Get-TunnelText))
+$lock = [Threading.Mutex]::new($false, 'Global\NordTray-service-changes')
+$owned = $false
 try {
-    $app = @(Get-Process -Name 'NordVPN' -ErrorAction SilentlyContinue)
-    if ($app.Count) { $app | Stop-Process -Force -ErrorAction SilentlyContinue; Add-Log 'NordVPN app ended' }
+    try { $owned = $lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owned = $true }
+    if (-not $owned) { throw 'Another service change is in progress.' }
+    $session = (Get-Process -Id $PID).SessionId
+    $app = @(Get-Process -Name 'NordVPN' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session })
+    if ($app | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero }) { throw 'Close the NordVPN window before resetting.' }
+    if ($app.Count) { $app | Stop-Process -Force -ErrorAction Stop; Add-Log 'NordVPN app ended' }
 
     [void](Get-Service -Name $service -ErrorAction Stop)
     if ((Get-Service -Name $service).Status -ne 'Stopped') {
@@ -107,4 +113,8 @@ try {
 catch {
     Add-Log ('finished with an error: ' + $_.Exception.Message)
     exit 1
+}
+finally {
+    if ($owned) { $lock.ReleaseMutex() }
+    $lock.Dispose()
 }

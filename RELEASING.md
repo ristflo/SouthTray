@@ -12,16 +12,18 @@ release goes to other PCs.
 | Sources | as they are | committed: no change to a tracked file, no source file outside git; the commit is recorded |
 | Signer | the certificate of `SouthTray-codesign.cer`, found by its thumbprint; unsigned (with a warning) when it is missing | that certificate, required |
 | Time stamp | if the server answers | required |
-| Checks | file versions of both exes, helper level, signatures intact | the same, the catalog valid, and an existing zip of the version with other contents refused (`-Force` overrides) |
-| Output | `dist\SouthTray-<version>\`, `dist\SouthTray-<version>-dev.zip` | `dist\SouthTray-<version>.zip`, `dist\Install-SouthTray.ps1` (signed), `dist\SouthTray-<version>.sha256.txt` |
+| Checks | Matching versions and helper level, pinned valid signatures when signed | Also requires a valid catalog, timestamps and a fresh version directory |
+| Output | `dist\SouthTray-<version>\`, `dist\SouthTray-<version>-dev.zip` | `dist\v<version>\` with portable folder, ZIP, signed installer and checksums |
 
 The certificate is SouthTray's own, self-signed (`New-SouthTraySigningCert.ps1`; the private key cannot be exported
 and stays in the maintainer's certificate store). Its thumbprint is pinned in `Install-SouthTray.ps1`
 (`$Publisher`); the build refuses to run when the two differ. A new certificate means a new pin and a new
-release. A self-signed certificate is enough for a relationship where the thumbprint reaches the user by another
-way (this file, the release page); SmartScreen and antivirus programs do not trust it. Microsoft describes the
-options for a trusted publisher in
-[code signing for Smart App Control](https://learn.microsoft.com/en-us/windows/apps/develop/smart-app-control/code-signing-for-smart-app-control).
+release. The build, the installer and the export check each signature with one rule (`Test-PinnedSignature` in
+`Install-SouthTray.ps1`): the signer is the pinned certificate, and Windows answers either `Valid` (the certificate
+is trusted on that PC) or exactly CERT_E_UNTRUSTEDROOT (0x800B0109, shown as `UnknownError`), and then only if the
+pinned certificate is its own root and an untrusted root is the only problem of its chain. Any other answer fails.
+The catalog check then compares every file with its hash. For local unsigned testing use `-NoSign`. The
+installer cannot use an unsigned archive. Microsoft describes publisher options in [code signing for Smart App Control](https://learn.microsoft.com/en-us/windows/apps/develop/smart-app-control/code-signing-for-smart-app-control).
 
 What the release contains, and what checks it:
 
@@ -36,8 +38,8 @@ What the release contains, and what checks it:
 
 ## Steps
 
-1. Raise `AppInfo.Version` in `Shared.cs` and the `assemblyIdentity` version in both manifests; add the history line
-   in `Shared.cs`. Commit.
+1. Run `.\tests\Run-Tests.ps1`. Raise `AppInfo.Version` in `Shared.cs` and both manifest versions together.
+   Record the change and commit all inputs. Existing version folders stay immutable even with `-Force`.
 2. `.\Build-SouthTrayPortable.ps1 -Release`. It stops at the first failed check.
 3. Test the zip with the installer on a PC that is not the build PC (a disposable VM is best): install, first start,
    **Set up reset**, untick an extra and tick it again, uninstall. A zip that fails a check must leave the previous
@@ -60,5 +62,4 @@ What the release contains, and what checks it:
    data. Uploading to VirusTotal makes a file available to every antivirus vendor; a hash search does not.
 4. **Tell the users** the release identity, how to verify it, and Microsoft's answer when it comes.
 
-The installer adds Defender exclusions for SouthTray's own files on a PC whose Defender the user manages
-(see the README). That does not answer whether a detection is right; only the steps above do.
+The installer leaves Defender settings unchanged. Keep flagged files isolated while investigating.

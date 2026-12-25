@@ -4,11 +4,10 @@
 
 .DESCRIPTION
     run\ (next to this script, not in git) holds the developer copy: SouthTray.exe, SouthTray-admin.exe, and its
-    settings.txt, SouthTray.log and openvpn\ - they stay there across builds (Build-SouthTrayPortable.ps1 empties
-    dist\, and a SouthTray running from dist\ would block the next build).
+    settings.txt, SouthTray.log and openvpn\ stay there across builds.
 
     1. builds first (a developer build) when -Build is given, or when the build of the current version is missing
-       or older than the sources
+       or its fingerprint differs from the current inputs or outputs
     2. ends the SouthTray of run\ - only that one, in this sign-in; another copy (an installed one) keeps running
        and has to be ended by hand, because only one SouthTray runs at a time
     3. the first time: takes over the settings and the log of the installed copy
@@ -29,16 +28,14 @@ $ErrorActionPreference = 'Stop'
 $run     = Join-Path $PSScriptRoot 'run'
 $version = [regex]::Match((Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Shared.cs') -Raw), 'const string Version = "(\d+\.\d+)"').Groups[1].Value
 $dist    = Join-Path $PSScriptRoot ('dist\SouthTray-' + $version)
-$files   = 'SouthTray.exe', 'SouthTray-admin.exe'
+. (Join-Path $PSScriptRoot 'tools\BuildInputs.ps1')
 
 # 1. the build
-$built = @($files | ForEach-Object { Get-Item -LiteralPath (Join-Path $dist $_) -ErrorAction SilentlyContinue })
-$sources = @(Get-ChildItem -LiteralPath $PSScriptRoot -File | Where-Object { $_.Name -match '\.(cs|rsp|manifest|ico)$' -or $_.Name -in 'Build-SouthTrayPortable.ps1', 'bypass-networks-default.txt' })
-$newest = ($sources | Measure-Object -Property LastWriteTimeUtc -Maximum).Maximum
-if ($Build -or $built.Count -lt 2 -or ($built | Where-Object { $_.LastWriteTimeUtc -lt $newest })) {
+if ($Build -or -not (Test-SouthTrayBuild $PSScriptRoot $dist)) {
     Write-Host 'building'
     & (Join-Path $PSScriptRoot 'Build-SouthTrayPortable.ps1') | ForEach-Object { Write-Host ('  ' + $_) }
 }
+if (-not (Test-SouthTrayBuild $PSScriptRoot $dist)) { throw 'Incomplete developer build.' }
 
 # 2. the SouthTray of run\, in this sign-in
 $session = (Get-Process -Id $PID).SessionId
@@ -61,7 +58,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $run 'settings.txt')) -and (Test-Pat
 foreach ($f in 'NordTray.exe', 'NordTray-admin.exe') { $o = Join-Path $run $f; if (Test-Path -LiteralPath $o) { Remove-Item -LiteralPath $o -Force } }
 
 # 4. copy and start
-foreach ($f in $files + 'bypass-networks-default.txt') { Copy-Item -LiteralPath (Join-Path $dist $f) -Destination $run -Force }
+Copy-SouthTrayBuild $dist $run
 $exe = Join-Path $run 'SouthTray.exe'
 Write-Host ('SouthTray ' + (Get-Item -LiteralPath $exe).VersionInfo.FileVersion + ' in ' + $run)
 if (-not $NoStart) { Start-Process -FilePath $exe; Write-Host 'started: look for the shield in the notification area' }

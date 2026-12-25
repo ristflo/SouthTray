@@ -1,30 +1,22 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Installs SouthTray into C:\Program Files\SouthTray and adds Windows Defender exclusions for it.
+Installs SouthTray into C:\Program Files\SouthTray.
     Run it from a PowerShell started as administrator.
 
 .DESCRIPTION
-    For a PC whose Defender you manage yourself. On a PC whose Defender is managed by an organisation (joined
-    to a domain or to Entra ID, or with Defender exclusions set by policy) it adds no exclusions unless -Force
-    is given: there they have to come from IT, and a local change may be against the rules or be overwritten.
+The installer leaves antivirus settings and existing exclusions alone. -NoDefender remains accepted for compatibility.
 
     It comes next to the release zip SouthTray-<version>.zip, not in it: do not unpack the zip yourself.
 
     What it does:
-      1. Windows Defender, first, before any SouthTray file is written: excludes exactly these files (not the folder)
-            C:\Program Files\SouthTray\SouthTray.exe
-            C:\Program Files\SouthTray\SouthTray-admin.exe
-            C:\Program Files\WindowsOptimization\SouthTray-admin.exe   (the copy the reset task runs)
-         also from the attack surface reduction rules, if any of them is switched on.
+1. Selects the release and records its SHA-256.
       2. unpacks the zip into a new folder next to the installation (only administrators can write there) and checks
          it before anything else happens: exactly one SouthTray.exe, SouthTray-admin.exe and SouthTray.cat, nothing
          unknown; SouthTray.cat (the signed list of the release's hashes) and both exes signed by SouthTray's
          certificate (pinned below: $Publisher), signatures intact, the catalog valid for the files, both exes of the
-         zip's version. A zip that fails any check changes nothing and its helper never runs. While the zip and the
-         new files are read, they are excluded from Defender too (only for that moment): Defender scans an archive
-         when it is opened and would otherwise take it away.
-         Source: the newest SouthTray-<version>.zip next to this script or in dist\ (the project folder), or -Zip.
+   zip's version. A failed validation leaves the installed files unchanged.
+    Source: the newest release alongside this script or under dist\v<version>, or an explicit -Zip path.
       3. ends the SouthTray of this installation that runs in this sign-in (if another user runs it: stops, unless
          -Force), and swaps the checked files in. If that fails, the files from before come back.
       4. sets up the tasks "\WindowsOptimization\Reset NordVPN connection" and "\WindowsOptimization\SouthTray extras"
@@ -35,8 +27,7 @@
          copy is then removed), and starts it (without administrator rights)
       6. a Start menu entry "SouthTray" for all users
       7. an installation from before the new name (NordTray up to 1.10, in C:\Program Files\NordVPNTray) is replaced: its
-         settings, tasks and autostart entry are taken over (steps 4 and 5); its files, Start menu entry and Defender
-         exclusions are removed
+   settings, tasks and autostart entry are taken over. Its program files and Start menu entry are removed.
 
     SouthTray keeps its settings and log in %LOCALAPPDATA%\SouthTray of each user.
     If the administrator account differs from the signed-in user, step 5 is left out: that user then
@@ -44,13 +35,13 @@
 
     -Uninstall: SouthTray-admin.exe --remove-reset gives back what SouthTray changed in NordVPN (services, data
     consent, switches, protocol) and removes the tasks; then the files this installer put there, the autostart entry
-    pointing at it, the Start menu entry and the exclusions. Settings and logs in %LOCALAPPDATA%\SouthTray stay.
+   pointing at it and the Start menu entry. Settings and logs in %LOCALAPPDATA%\SouthTray stay.
     If NordVPN's settings cannot be given back now (only while its VPN is off), it says so and ends with exit
-    code 1: run it again later. -NoDefender leaves Defender alone in both directions.
+    code 1. Keep the current installation and retry once the VPN is disconnected.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\Install-SouthTray.ps1
-    powershell -ExecutionPolicy Bypass -File .\Install-SouthTray.ps1 -Zip .\SouthTray-1.11-dev.zip
+    powershell -ExecutionPolicy Bypass -File .\Install-SouthTray.ps1 -Zip .\SouthTray-1.13.zip
     powershell -ExecutionPolicy Bypass -File .\Install-SouthTray.ps1 -Uninstall
 #>
 [CmdletBinding()]
@@ -69,10 +60,8 @@ $shortcut   = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\
 $oldTarget   = Join-Path $env:ProgramFiles 'NordVPNTray'
 $oldExe      = Join-Path $oldTarget 'NordTray.exe'
 $oldShortcut = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\NordVPN Tray.lnk'
-$oldExcluded = @($oldExe, (Join-Path $oldTarget 'NordTray-admin.exe'), (Join-Path $env:ProgramFiles 'WindowsOptimization\NordTray-admin.exe'))
 $oldOwned    = @('NordTray.exe', 'NordTray-admin.exe', 'NordTray.cat', 'README.txt', 'NordTray-codesign.cer', 'bypass-networks-default.txt')
 $runKey     = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-$excluded   = @($exe, $admin, $taskHelper)
 $required   = @('SouthTray.exe', 'SouthTray-admin.exe', 'SouthTray.cat')
 $optional   = @('README.txt', 'LICENSE.txt', 'SouthTray-codesign.cer', 'bypass-networks-default.txt')
 $owned      = $required + $optional            # the files this installer puts into $target, and removes again
@@ -88,26 +77,56 @@ $sameUser = [bool]$console -and ($console -eq $me.Name)
 function Write-Step([string]$text) { Write-Host ('  ' + $text) }
 function Write-Warn([string]$text) { Write-Host ('  ' + $text) -ForegroundColor Yellow }
 
-# May Defender be changed here?
-function Test-Defender {
-    if ($NoDefender) { Write-Step 'Defender: left alone (-NoDefender)'; return $false }
-    if (-not (Get-Command Add-MpPreference -ErrorAction SilentlyContinue)) { Write-Warn 'Defender: its PowerShell commands are missing - nothing changed'; return $false }
-    try { $status = Get-MpComputerStatus } catch { Write-Warn 'Defender: not running (another antivirus program?) - nothing changed'; return $false }
-    if (-not $status.AntivirusEnabled) { Write-Warn 'Defender: its antivirus is switched off (another antivirus program?) - nothing changed'; return $false }
-    $why = @()
-    if ((Get-CimInstance Win32_ComputerSystem).PartOfDomain) { $why += 'joined to a domain' }
-    if ((& "$env:SystemRoot\System32\dsregcmd.exe" /status 2>$null) -match 'AzureAdJoined\s*:\s*YES') { $why += 'joined to Entra ID' }
-    if (Test-Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions') { $why += 'Defender exclusions are set by policy' }
-    if ($why.Count -and -not $Force) {
-        Write-Warn ('Defender: NOT changed - this PC is managed (' + ($why -join ', ') + '). Exclusions have to come from its IT;')
-        Write-Warn '          -Force changes it anyway, if you are allowed to.'
-        return $false
+# A backup and a placement are separate operations. Untouched files have no undo entry.
+function Install-VerifiedFiles([string]$Destination, [string]$Source, [string[]]$Names) {
+    [void][IO.Directory]::CreateDirectory($Destination)
+    $backupDir = Join-Path $Destination ('.rollback-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($backupDir)
+    $undo = New-Object System.Collections.Stack
+    try {
+        foreach ($name in $Names) {
+            $path = Join-Path $Destination $name
+            $incoming = Join-Path $Source $name
+            if (Test-Path -LiteralPath $path) {
+                if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Expected a file at $path" }
+                $original = Join-Path $backupDir $name
+                $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+                Move-Item -LiteralPath $path -Destination $original
+                $undo.Push(@{ Path = $path; Original = $original; Hash = $hash })
+            }
+            if (Test-Path -LiteralPath $incoming -PathType Leaf) {
+                Move-Item -LiteralPath $incoming -Destination $path
+                $undo.Push(@{ Path = $path })
+            }
+        }
+    } catch {
+        $reason = $_.Exception.Message
+        $failures = @()
+        while ($undo.Count) {
+            $step = $undo.Pop()
+            try {
+                if ($step.Original) {
+                    Move-Item -LiteralPath $step.Original -Destination $step.Path
+                    if ((Get-FileHash -LiteralPath $step.Path -Algorithm SHA256).Hash -ne $step.Hash) {
+                        throw "Restored bytes differ at $($step.Path)"
+                    }
+                } elseif (Test-Path -LiteralPath $step.Path) {
+                    Remove-Item -LiteralPath $step.Path -Force
+                }
+            } catch { $failures += $_.Exception.Message }
+        }
+        if ($failures.Count) {
+            throw "Install failed ($reason). Incomplete rollback. Inspect $backupDir. $($failures -join '; ')"
+        }
+        [IO.Directory]::Delete($backupDir)
+        $errorRecord = New-Object System.IO.IOException("Install failed ($reason). Previous files restored.")
+        $errorRecord.Data['RolledBack'] = $true
+        throw $errorRecord
     }
-    return $true
-}
-function Test-AsrOn {
-    $actions = @((Get-MpPreference).AttackSurfaceReductionRules_Actions)
-    return [bool]($actions | Where-Object { $_ -eq 1 -or $_ -eq 6 })      # 1 block, 6 warn
+    foreach ($step in $undo) {
+        if ($step.Original) { Remove-Item -LiteralPath $step.Original -Force -ErrorAction SilentlyContinue }
+    }
+    try { [IO.Directory]::Delete($backupDir) } catch { Write-Warning "Backup remains at $backupDir" }
 }
 
 # The SouthTray processes of this installation: in this sign-in (ended), and in others (only with -Force)
@@ -136,16 +155,6 @@ function Remove-OldInstallation {
         else { Remove-Item -LiteralPath $oldTarget -Force; Write-Step ('removed   ' + $oldTarget) }
     }
 }
-# the exclusions of files that are gone; the old helper's stays while that file is there (its task still runs it)
-function Remove-OldExclusions {
-    $gone = @($oldExcluded | Where-Object { -not (Test-Path -LiteralPath $_) })
-    $now = @((Get-MpPreference).ExclusionPath); $asr = @((Get-MpPreference).AttackSurfaceReductionOnlyExclusions)
-    foreach ($f in $gone) {
-        if ($now -contains $f) { Remove-MpPreference -ExclusionPath $f; Write-Step ('Defender: exclusion removed   ' + $f) }
-        if ($asr -contains $f) { Remove-MpPreference -AttackSurfaceReductionOnlyExclusions $f }
-    }
-}
-
 # SouthTray-admin.exe with a switch; shows what it wrote to its log; returns its exit code
 function Invoke-Helper([string]$helper, [string]$arguments) {
     $before = (Get-Date).AddSeconds(-1)
@@ -159,15 +168,35 @@ function Invoke-Helper([string]$helper, [string]$arguments) {
     return $p.ExitCode
 }
 
-# signed by SouthTray's certificate, signature intact ("Valid" where the certificate is trusted; "UnknownError" or
-# "NotTrusted" where its self-signed root is not - the hash is checked either way; "HashMismatch" or "NotSigned" fail)
-function Test-Signed([string]$file) {
-    $s = Get-AuthenticodeSignature -FilePath $file
-    if (-not $s.SignerCertificate) { return (Split-Path -Leaf $file) + ' is not signed' }
-    if ($s.SignerCertificate.Thumbprint -ne $Publisher) { return (Split-Path -Leaf $file) + ' is signed by another certificate (' + $s.SignerCertificate.Subject + ', ' + $s.SignerCertificate.Thumbprint + ')' }
-    if ($s.Status -notin 'Valid', 'UnknownError', 'NotTrusted') { return (Split-Path -Leaf $file) + ': signature ' + $s.Status + ' - ' + $s.StatusMessage }
+# Signed by the pinned certificate, and the signature verified by Windows. '' when it passes, else the reason.
+# "Valid" where Windows trusts the certificate. Where it does not - SouthTray's certificate is self-signed, so that is
+# most PCs - exactly one other answer passes: CERT_E_UNTRUSTEDROOT (0x800B0109, which PowerShell reports as
+# "UnknownError" with that error's text). Windows gives it only after the file's hash matched (a changed file is
+# "HashMismatch"). It passes only if the pinned certificate is its own root and an untrusted root is the only problem of
+# its chain. Every other answer fails, including any other unknown error. Build-SouthTrayPortable.ps1 and
+# tools\Export-SouthTrayPublic.ps1 load this function from here, so the three agree.
+function Test-PinnedSignature([string]$file, [string]$pin) {
+    $name = Split-Path -Leaf $file
+    $s = Get-AuthenticodeSignature -LiteralPath $file
+    if (-not $s.SignerCertificate) { return $name + ' is not signed' }
+    if ($s.SignerCertificate.Thumbprint -ne $pin) { return $name + ' is signed by another certificate (' + $s.SignerCertificate.Subject + ', ' + $s.SignerCertificate.Thumbprint + ')' }
+    if ($s.Status -eq 'Valid') { return '' }
+    $why = $name + ': signature ' + $s.Status + ' - ' + $s.StatusMessage
+    # the text of 0x800B0109 as this PowerShell reports it (-2146762487 is 0x800B0109 as a signed 32-bit number)
+    $untrustedRoot = ([ComponentModel.Win32Exception]::new(-2146762487)).Message.TrimEnd('. ')
+    if ($s.Status -notin 'UnknownError', 'NotTrusted' -or ([string]$s.StatusMessage).TrimEnd('. ') -ne $untrustedRoot) { return $why }
+    $c = $s.SignerCertificate
+    if ($c.Subject -ne $c.Issuer) { return $why }
+    $chain = New-Object Security.Cryptography.X509Certificates.X509Chain
+    try {
+        $chain.ChainPolicy.RevocationMode = 'NoCheck'                 # a self-signed certificate has no revocation list
+        [void]$chain.Build($c)
+        $flags = @($chain.ChainStatus | ForEach-Object { [string]$_.Status })
+        if ($chain.ChainElements.Count -ne 1 -or $flags.Count -ne 1 -or $flags[0] -ne 'UntrustedRoot') { return $why }
+    } finally { $chain.Reset() }
     return ''
 }
+function Test-Signed([string]$file) { Test-PinnedSignature $file $Publisher }
 
 # ---------------------------------------------------------------- removing
 if ($Uninstall) {
@@ -178,16 +207,10 @@ if ($Uninstall) {
     if ($helper) {
         $code = Invoke-Helper $helper '--remove-reset'
         if ($code -eq 0) { Write-Step 'tasks removed, NordVPN''s extras given back' }
-        elseif ($code -eq 7) { Write-Warn 'tasks removed, but NordVPN''s settings could not all be given back now (only while its VPN is off): disconnect and run -Uninstall again'; $rc = 1 }
+        elseif ($code -eq 7) { Write-Warn 'Restoration incomplete. Keep the helper, disconnect the VPN and retry removal. Check the setup log for conflicts.'; $rc = 1 }
         else { Write-Warn ('the tasks were NOT removed (exit code ' + $code + '); log: ' + $setupLog + '. Run -Uninstall again.'); $rc = 1 }
     }
-    if (Test-Defender) {
-        $now = @((Get-MpPreference).ExclusionPath)
-        foreach ($f in $excluded) { if ($now -contains $f) { Remove-MpPreference -ExclusionPath $f; Write-Step ('Defender: exclusion removed   ' + $f) } }
-        $asr = @((Get-MpPreference).AttackSurfaceReductionOnlyExclusions)
-        foreach ($f in $excluded) { if ($asr -contains $f) { Remove-MpPreference -AttackSurfaceReductionOnlyExclusions $f } }
-        Remove-OldExclusions
-    }
+    if ($rc) { exit $rc }
     $run = (Get-ItemProperty -Path $runKey -Name 'SouthTray' -ErrorAction SilentlyContinue).SouthTray
     if ($run -is [string] -and $run.Trim().Trim('"') -eq $exe) { Remove-ItemProperty -Path $runKey -Name 'SouthTray'; Write-Step 'SouthTray no longer starts with Windows' }
     if (Test-Path -LiteralPath $shortcut) {
@@ -214,13 +237,16 @@ if ($Zip) {
     $zipItem = Get-Item -LiteralPath $Zip
     if ($zipItem.Name -notmatch '^SouthTray-(\d+)\.(\d+)(-dev)?\.zip$') { throw ('Not a SouthTray release zip: ' + $zipItem.Name) }
 } else {
-    # the newest release zip: SouthTray-<major>.<minor>.zip next to this script, or in dist\ (the project folder)
-    $zipItem = @($PSScriptRoot, (Join-Path $PSScriptRoot 'dist')) | ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter 'SouthTray-*.zip' -File -ErrorAction SilentlyContinue } |
+    $dist = Join-Path $PSScriptRoot 'dist'
+    $folders = @($PSScriptRoot, $dist)
+    if (Test-Path -LiteralPath $dist -PathType Container) {
+        $folders += @(Get-ChildItem -LiteralPath $dist -Directory | Where-Object { $_.Name -match '^v\d+\.\d+$' } | ForEach-Object { $_.FullName })
+    }
+    $zipItem = $folders | ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter 'SouthTray-*.zip' -File -ErrorAction SilentlyContinue } |
         Where-Object { $_.Name -match '^SouthTray-(\d+)\.(\d+)\.zip$' } | Sort-Object { [version]($_.BaseName.Substring('SouthTray-'.Length)) } -Descending | Select-Object -First 1
 }
 if (-not $zipItem) {
-    throw ('No SouthTray-<version>.zip next to this script (' + $PSScriptRoot + '). If it was there before, Defender may have taken it: ' +
-           'Windows Security > Virus & threat protection > Protection history > the entry > Actions > Allow on device, then run this again.')
+    throw 'Release ZIP missing. Verify the download and its published hash before retrying.'
 }
 $zipVersion = [regex]::Match($zipItem.Name, '^SouthTray-(\d+\.\d+)').Groups[1].Value
 Write-Step ('release   ' + $zipItem.FullName + '   (SHA-256 ' + (Get-FileHash -LiteralPath $zipItem.FullName -Algorithm SHA256).Hash + ')')
@@ -239,24 +265,9 @@ $oldRunValue = (Get-ItemProperty -Path $runKey -Name 'NordTray' -ErrorAction Sil
 if ($oldRunValue -is [string] -and $oldRunValue.Trim().Length -gt 0) { $previous += $oldRunValue.Trim().Trim('"') }
 $previous = @($previous | Where-Object { $_ -and (Split-Path -Parent $_).TrimEnd('\') -ne $target } | Select-Object -Unique)
 
-# 1. Defender, before any file is written
-$defender = Test-Defender
-if ($defender) {
-    foreach ($f in $excluded) { Add-MpPreference -ExclusionPath $f }
-    $now = @((Get-MpPreference).ExclusionPath)
-    foreach ($f in $excluded) { if ($now -contains $f) { Write-Step ('Defender: excluded   ' + $f) } else { Write-Warn ('Defender: exclusion NOT in effect (Tamper Protection or a policy?)   ' + $f) } }
-    if (Test-AsrOn) {
-        foreach ($f in $excluded) { Add-MpPreference -AttackSurfaceReductionOnlyExclusions $f }
-        Write-Step 'Defender: also excluded from the attack surface reduction rules'
-    }
-}
-
 # 2. unpacked into a new folder of its own, and checked there
 $staging = Join-Path $env:ProgramFiles ('SouthTray.new-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-$temporary = @($zipItem.FullName) + @($owned | ForEach-Object { Join-Path $staging $_ })
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-if ($defender) { foreach ($f in $temporary) { Add-MpPreference -ExclusionPath $f } }
-$backup = @{}
 try {
     [void][IO.Directory]::CreateDirectory($staging)
     $archive = [IO.Compression.ZipFile]::OpenRead($zipItem.FullName)
@@ -282,32 +293,21 @@ try {
         if ($v -ne ($zipVersion + '.0.0')) { $problems += ($f + ' is version ' + $v + ', not ' + $zipVersion) }
     }
     if ($problems.Count) { throw ('The release did not pass the checks - nothing installed, its helper not started: ' + ($problems -join '; ')) }
-    $sig = Get-AuthenticodeSignature -FilePath (Join-Path $staging 'SouthTray.exe')
-    Write-Step ('checked   catalog and signatures of ' + $Publisher + ' (' + $sig.SignerCertificate.GetNameInfo('SimpleName', $false) + $(if ($sig.Status -eq 'Valid') { ', trusted here' } else { ', certificate not trusted here' }) + '), version ' + $zipVersion)
+    Write-Step ('Verified the catalog and signatures of ' + $Publisher + ', version ' + $zipVersion)
 
     # 3. the checked files in place of the old ones; the old ones come back if that fails
+    $restart = $sameUser -and ($previous -contains $oldExe -or (Get-Process -Name SouthTray -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session -and $_.Path -eq $exe }))
     Stop-SouthTray
-    [void][IO.Directory]::CreateDirectory($target)
-    try {
-        foreach ($f in $owned) {
-            $old = Join-Path $target $f; $new = Join-Path $staging $f
-            if (Test-Path -LiteralPath $old) { $keep = $old + '.previous'; if (Test-Path -LiteralPath $keep) { Remove-Item -LiteralPath $keep -Force }; Move-Item -LiteralPath $old -Destination $keep; $backup[$old] = $keep }
-            if (Test-Path -LiteralPath $new) { Move-Item -LiteralPath $new -Destination $old }
+    try { Install-VerifiedFiles $target $staging $owned }
+    catch {
+        if ($restart -and $_.Exception.Data['RolledBack'] -and (Test-Path -LiteralPath $exe)) {
+            Start-Process -FilePath (Join-Path $env:SystemRoot 'explorer.exe') -ArgumentList ('"' + $exe + '"')
         }
-    } catch {
-        foreach ($f in $owned) { $p = Join-Path $target $f; if (-not $backup.ContainsKey($p) -and (Test-Path -LiteralPath $p)) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue } }
-        foreach ($k in $backup.Keys) { if (Test-Path -LiteralPath $k) { Remove-Item -LiteralPath $k -Force -ErrorAction SilentlyContinue }; Move-Item -LiteralPath $backup[$k] -Destination $k -Force }
-        throw ('Installing the files failed (' + $_.Exception.Message + '): the installation from before is back.')
+        throw
     }
-    foreach ($k in $backup.Values) { Remove-Item -LiteralPath $k -Force -ErrorAction SilentlyContinue }
     Write-Step ('installed ' + $target + '   (version ' + (Get-Item -LiteralPath $exe).VersionInfo.FileVersion + ')')
 } finally {
     if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue }
-    if ($defender) { foreach ($f in $temporary) { Remove-MpPreference -ExclusionPath $f -ErrorAction SilentlyContinue } }
-}
-if ($defender) {
-    $quarantined = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { ($_.Resources -join ' ') -match 'SouthTray|NordTray' })
-    if ($quarantined.Count) { Write-Warn 'Defender has detected SouthTray before (Windows Security > Protection history); the installed files are excluded now.' }
 }
 
 if ($sameUser) {
@@ -320,8 +320,7 @@ if ($sameUser) {
     else { Write-Warn ('the reset task was NOT set up (log: ' + $setupLog + '). SouthTray works, but cannot repair a stuck VPN: "Set up reset" in its window.') }
     # 5. the settings of the copy of this account used so far, if this account has none here yet: a portable copy keeps
     #    them next to its exe, an installed copy (Install-SouthTrayDev.ps1) in %LOCALAPPDATA%\WindowsOptimization\SouthTray.
-    #    The preferences (settings.txt, with the encrypted OpenVPN credentials; bypass-networks.txt) - and a running OpenVPN connection of
-    #    that copy (its session record and config), so that the new copy knows it; not its logs.
+    # Copy preferences only. Session ownership stays with the originating copy.
     $home_ = Join-Path $env:LOCALAPPDATA 'SouthTray'
     $candidates = @($previous | ForEach-Object { Split-Path -Parent $_ }) + @('NordTray', 'WindowsOptimization\SouthTray', 'WindowsOptimization\NordTray' | ForEach-Object { Join-Path $env:LOCALAPPDATA $_ })
     $old = $candidates | Where-Object { $_.TrimEnd('\') -ne $home_ -and (Test-Path -LiteralPath (Join-Path $_ 'settings.txt')) } | Select-Object -First 1
@@ -330,15 +329,8 @@ if ($sameUser) {
         [void][IO.Directory]::CreateDirectory($home_)
         Copy-Item -LiteralPath (Join-Path $old 'settings.txt') -Destination $home_
         if (Test-Path -LiteralPath (Join-Path $old 'bypass-networks.txt')) { Copy-Item -LiteralPath (Join-Path $old 'bypass-networks.txt') -Destination $home_ }
-        $session_ = Join-Path $old 'openvpn\session.dat'
-        if (Test-Path -LiteralPath $session_) {
-            $ovpnPid = 0; [void][int]::TryParse(@(Get-Content -LiteralPath $session_)[0], [ref]$ovpnPid)
-            $ovpn = Get-Process -Id $ovpnPid -IncludeUserName -ErrorAction SilentlyContinue
-            if ($ovpn -and $ovpn.ProcessName -eq 'openvpn' -and $ovpn.UserName -eq $me.Name) {
-                [void][IO.Directory]::CreateDirectory((Join-Path $home_ 'openvpn'))
-                foreach ($f in 'session.dat', 'southtray.ovpn', 'nordtray.ovpn') { if (Test-Path -LiteralPath (Join-Path $old ('openvpn\' + $f))) { Copy-Item -LiteralPath (Join-Path $old ('openvpn\' + $f)) -Destination (Join-Path $home_ 'openvpn') } }
-                Write-Step '  the running OpenVPN connection of that copy is handed over'
-            }
+        if (Test-Path -LiteralPath (Join-Path $old 'openvpn\session.dat')) {
+            Write-Step '  Previous OpenVPN session left with its original copy. Disconnect there before switching.'
         }
         Write-Step ('settings taken over from ' + $old + ' (client, location, options, OpenVPN credentials)')
         Write-Step ('  That copy is no longer started: delete its folder by hand once the new one works. Not with its')
@@ -359,7 +351,6 @@ if ($sameUser) {
 
 # 7. the installation from before the new name
 Remove-OldInstallation
-if ($defender) { Remove-OldExclusions }
 
 # 6. Start menu
 $ws = New-Object -ComObject WScript.Shell

@@ -9,7 +9,7 @@
 
     What a self-signed signature does and does not do:
       - it shows whether a file was changed after it was signed, and that all releases come from the same key
-      - on a PC that trusts the certificate (-Trust, or the commands in the README.txt of the zip), Windows
+      - on a PC that trusts the certificate (an explicit choice with -Trust), Windows
         shows the publisher "SouthTray project" in the UAC prompt instead of "Unknown publisher"
       - it does NOT help with antivirus programs or SmartScreen: they only trust certificates of a public
         certificate authority. For those, a real code signing certificate is needed.
@@ -54,4 +54,4 @@ if ($Trust) {
         Write-Host ('trusted   added to CurrentUser\' + $store)
     }
 }
-Write-Host 'Build-SouthTrayPortable.ps1 signs with it from now on.'
+Write-Host ('Set $Publisher in Install-SouthTray.ps1 to ' + $cert.Thumbprint + ' before building with this certificate.')
