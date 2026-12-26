@@ -226,7 +226,7 @@ it again.
 | Tick box | What it is on Windows | Unticked: SouthTray ... | Ticked again: SouthTray ... |
 | --- | --- | --- | --- |
 | Threat Protection (with CyberSec): web protection with all its categories, file and download protection, the scanners, email protection, ad and tracker blocking | the service `nordsec-threatprotection-service` and its child process; switches in NordVPN's settings | disables and stops the service (ends its processes if it does not stop within 20 s); sets the switches to off | gives the service its start type back and switches on again the switches it switched off |
-| Dark Web Monitor (and "Pro") | a switch in NordVPN's settings; no process of its own | sets the switch to off | switches it on again, if SouthTray switched it off |
+| Dark Web Monitor (and "Pro") | a switch in NordVPN's settings; no process of its own. It follows your Nord account: the NordVPN app sets the switch from the account at each start | sets the switch to off; if the NordVPN app switches it on again from the account right afterwards, SouthTray leaves it and the window says to switch it off in the NordVPN app (its settings open Nord's account page) | switches it on again, if SouthTray switched it off |
 | NordVPN's updater | the service `NordUpdaterService` | disables and stops it; NordVPN then gets no updates while SouthTray is closed (while it runs, SouthTray looks for them, see below) | gives the service back (automatic start, started) |
 | Analytics (telemetry beyond the essential) | the data consent the app and the service read at their start: `HKLM\SOFTWARE\NordSec\InstalledProducts\NordVPN\DataConsentV2`, value `Consent` (Undefined 0, EssentialOnly 1, All 2, Analytics 3, Advertising 4) | sets it to EssentialOnly - what the most restrictive choice in the app stores; applies at NordVPN's next start | gives back the value from before, unless it was changed meanwhile |
 
@@ -263,7 +263,9 @@ it again.
   partly done, or failed. SouthTray acts at once after a change in the window, and otherwise checks a minute after
   its start, every 10 minutes and after each action. It changes NordVPN's settings by itself at most once a day:
   if NordVPN keeps switching something back on, the window says so instead of restarting the service over and
-  over.
+  over. After it switched something off, SouthTray looks again while the NordVPN app runs (it starts the app to
+  bring Meshnet back): a switch the app set on again from the Nord account is left alone from then on
+  (`extras_from_account=` in `settings.txt`) and shown in the window, until it is off or its extra is ticked.
 - **The tasks are recognised by their definition**, not their name: SouthTray starts a task only if it runs
   exactly SouthTray's helper in `C:\Program Files\WindowsOptimization` with its switch. A task of that name that
   runs anything else is left alone and shown as a conflict; one that cannot be read counts as "not readable", not

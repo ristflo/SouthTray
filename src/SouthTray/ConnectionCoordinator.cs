@@ -513,6 +513,10 @@ namespace SouthTray
             string unreadable;
             List<string> on = NordExtras.SwitchesOn(off, out unreadable);
             if (unreadable.Length > 0 && (off & (Extra.ThreatProtection | Extra.DarkWebMonitor)) != 0) Log.Write("NordVPN's settings cannot be read: " + unreadable);
+            // switches the NordVPN app takes from the Nord account: switching them off here would not last
+            List<string> fromAccount = Preferences.AccountSwitches;
+            on.RemoveAll(fromAccount.Contains);
+            List<string> turnOff = new List<string>(on);
             on.AddRange(NordExtras.SwitchedOffBySouthTray(Extra.All & ~off));       // switched on again: needs the service restart too
             string protocol = allowSettings && NordExtras.ProtocolPending(Preferences.NordProtocol) ? Preferences.NordProtocol : null;
             if (!allowSettings) on.Clear();
@@ -520,6 +524,9 @@ namespace SouthTray
             Target back = Preferences.Last;
             bool reconnect = on.Count > 0 && disconnectFirst && Nord.GetState().NordTunnelUp;
             if (!disconnectFirst && Nord.GetState().NordTunnelUp) { on.Clear(); allowSettings = false; protocol = null; }
+            // nothing to change in NordVPN's settings (or only switches from the account): the helper leaves them alone
+            if (on.Count == 0) allowSettings = false;
+            if (!allowSettings) turnOff.Clear();
             DateTime asked = DateTime.Now;
             string id = RequestId.New();
             try
@@ -554,6 +561,23 @@ namespace SouthTray
             {
                 try { Connect(back); done += " " + Result; }
                 catch (Exception ex) { throw new InvalidOperationException(done + " Reconnect failed: " + ex.Message, ex); }
+            }
+            // The NordVPN app writes some switches from the Nord account at its start (Dark Web Monitor): while it runs (just
+            // started to bring Meshnet back or to connect again, or already running), see whether what was switched off comes back.
+            if (turnOff.Count > 0 && outcome.Success && (how == "ok" || how == "partial"))
+            {
+                List<string> returned = new List<string>();
+                WaitFor(delegate { returned = NordExtras.SwitchesOn(off).FindAll(turnOff.Contains); return returned.Count > 0 || !Nord.AppRunning(); }, 10);
+                if (returned.Count > 0)
+                {
+                    List<string> all = new List<string>(Preferences.AccountSwitches);
+                    foreach (string k in returned) if (!all.Contains(k)) all.Add(k);
+                    Preferences.AccountSwitches = all;
+                    try { Preferences.Save(); } catch (Exception ex) { Log.Write("switches from the Nord account not saved: " + ex.Message); }
+                    string names = NordExtras.Names(NordExtras.Of(returned));
+                    Log.Write(names + " switched on again by the NordVPN app from the Nord account, right after SouthTray switched it off (" + string.Join(", ", returned.ToArray()) + "): SouthTray leaves it until it is off");
+                    done += " " + names + " came back on from your Nord account: switch it off in the NordVPN app.";
+                }
             }
             if (on.Count > 0 && how != "deferred" && outcome.Success)
             {

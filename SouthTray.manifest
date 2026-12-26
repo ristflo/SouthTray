@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <!-- Embedded into SouthTray.exe (SouthTray.rsp). Keep the version equal to AppInfo.Version in Shared.cs. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.14.0.0" name="SouthTray" type="win32"/>
+  <assemblyIdentity version="1.15.0.0" name="SouthTray" type="win32"/>
   <description>SouthTray: unofficial tray control for NordVPN</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
     <security>

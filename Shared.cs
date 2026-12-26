@@ -38,10 +38,12 @@ namespace SouthTray
     // 1.13 new icon: the Southern Cross on a shield (icons\); the tray icon follows a light or dark taskbar.
     // 1.14 the NordVPN app opens its window again when started by hand (its "start minimized" is on only while SouthTray
     //      starts it in the background); NordVPN's own start at sign-in is disabled while SouthTray starts with Windows.
+    // 1.15 a switch the NordVPN app takes back from the Nord account (Dark Web Monitor) is noticed right after SouthTray
+    //      switched it off: SouthTray leaves it and says to switch it off in the app, instead of restarting the service daily.
     // Keep SouthTray.manifest and SouthTray-admin.manifest in step (Build-SouthTrayPortable.ps1 checks it).
     static class AppInfo
     {
-        public const string Version = "1.14";
+        public const string Version = "1.15";
         public const string FileVersion = Version + ".0.0";
         // What the helper (SouthTray-admin.exe) can do, as a number in its product version ("helper-level 5"), so that the
         // tray can tell without starting it. 1 extras with analytics, 2 NordVPN's protocol, 3 the tunnel check for

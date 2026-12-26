@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 namespace SouthTray
@@ -42,6 +43,10 @@ namespace SouthTray
             }
         }
         public string ExtrasTried = "";        // when SouthTray last changed NordVPN's settings by itself (yyyy-MM-dd HH:mm:ss): at most once a day
+        // switches of NordVPN's settings that the NordVPN app set on again from the Nord account right after SouthTray had
+        // switched them off (Dark Web Monitor follows the account): SouthTray leaves them and says so, until they are off.
+        // Replaced as a whole, never changed in place (read on other threads).
+        public List<string> AccountSwitches = new List<string>();
         public string UpdateNotified = "";     // the NordVPN version a notice was shown for
         public bool Lookup = true;             // ask api.nordvpn.com where the connection ends
         public Target Last = new Target();
@@ -96,6 +101,12 @@ namespace SouthTray
                     else if (k == "allow_nordvpn_updater") s.AllowUpdater = v.Trim() != "0";
                     else if (k == "allow_analytics") s.AllowAnalytics = v.Trim() != "0";
                     else if (k == "extras_settings_changed") s.ExtrasTried = v.Trim();
+                    else if (k == "extras_from_account")
+                    {
+                        List<string> keys = new List<string>();
+                        foreach (string key in v.Split(',')) { string t = key.Trim(); if (Regex.IsMatch(t, "^\\w+$") && !keys.Contains(t)) keys.Add(t); }
+                        s.AccountSwitches = keys;
+                    }
                     else if (k == "nordvpn_update_notified") s.UpdateNotified = v.Trim();
                     else if (k == "lookup") s.Lookup = v.Trim() != "0";
                     else if (k == "last") s.Last = Target.Parse(v);
@@ -214,6 +225,7 @@ namespace SouthTray
             l.Add("allow_nordvpn_updater=" + (AllowUpdater ? "1" : "0"));
             l.Add("allow_analytics=" + (AllowAnalytics ? "1" : "0"));
             l.Add("extras_settings_changed=" + ExtrasTried);
+            l.Add("extras_from_account=" + string.Join(",", AccountSwitches.ToArray()));
             l.Add("nordvpn_update_notified=" + UpdateNotified);
             l.Add("lookup=" + (Lookup ? "1" : "0"));
             l.Add("last=" + Last);

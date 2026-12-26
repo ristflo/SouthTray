@@ -107,6 +107,7 @@ namespace SouthTray
 
         // ---- NordVPN's extras and updates
         public List<string> ExtrasOn = new List<string>();     // switches on in NordVPN's settings, of the extras that are to stay off
+        public List<string> ExtrasFromAccount = new List<string>();     // ... of those, the ones the NordVPN app takes from the Nord account (left alone)
         public bool ExtrasTaskReady;                            // the task exists and takes SouthTray's wishes
         public bool HelperNeeded;                               // something to keep off or give back, but no task or an older helper
         public string ExtrasProblem = "";                       // NordVPN's settings cannot be read (unknown layout ...)
@@ -137,7 +138,8 @@ namespace SouthTray
             bool checkUpdate = !skipUpdate && (off & Extra.Updater) != 0 && DateTime.Now >= nextUpdateCheck;
             ThreadPool.QueueUserWorkItem(delegate
             {
-                List<string> on = new List<string>(); bool services = false, giveBack = false, task = false; string update = null, updateProblem = "", installed = "", settingsProblem = "";
+                List<string> on = new List<string>(), fromAccount = new List<string>(), accountOff = new List<string>();
+                bool services = false, giveBack = false, task = false; string update = null, updateProblem = "", installed = "", settingsProblem = "";
                 if (!skipUpdate) KeepAppStartLocked();
                 try
                 {
@@ -153,6 +155,12 @@ namespace SouthTray
                     if ((off & Extra.Analytics) != 0 && NordExtras.Consent != NordExtras.EssentialOnly) services = true;
                     on = NordExtras.SwitchesOn(off, out settingsProblem);
                     if ((off & (Extra.ThreatProtection | Extra.DarkWebMonitor)) == 0) settingsProblem = "";
+                    // switches the NordVPN app takes from the Nord account: shown, not changed. Off now (in the account, or
+                    // the extra is ticked): forgotten.
+                    List<string> account = Preferences.AccountSwitches;
+                    fromAccount = on.FindAll(account.Contains);
+                    on.RemoveAll(account.Contains);
+                    if (settingsProblem.Length == 0) accountOff = account.FindAll(delegate(string k) { return !fromAccount.Contains(k); });
                     // switches SouthTray switched off, of extras that may run again now: they are switched on again
                     foreach (string k in NordExtras.SwitchedOffBySouthTray(Extra.All & ~off)) on.Add("on again: " + k);
                     if (NordExtras.ProtocolPending(protocol)) on.Add("protocol");
@@ -175,7 +183,13 @@ namespace SouthTray
                         Maintain(false, immediate);
                         return;
                     }
-                    ExtrasOn = on; ExtrasTaskReady = task; ExtrasProblem = settingsProblem;
+                    ExtrasOn = on; ExtrasFromAccount = fromAccount; ExtrasTaskReady = task; ExtrasProblem = settingsProblem;
+                    if (accountOff.Count > 0 && !Busy)
+                    {
+                        Preferences.AccountSwitches = Preferences.AccountSwitches.FindAll(delegate(string k) { return !accountOff.Contains(k); });
+                        try { Preferences.Save(); Log.Write("off now, no longer left to the Nord account: " + string.Join(", ", accountOff.ToArray())); }
+                        catch (Exception ex) { Log.Write("switches from the Nord account not saved: " + ex.Message); }
+                    }
                     HelperNeeded = !task && (Preferences.KeepOff != Extra.None || giveBack || on.Count > 0);
                     if ((Preferences.KeepOff & Extra.Updater) == 0) { UpdateVersion = ""; UpdateProblem = ""; }          // NordVPN's updater does it
                     if (checkUpdate)

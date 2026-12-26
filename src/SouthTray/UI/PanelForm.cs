@@ -309,7 +309,7 @@ namespace SouthTray
                 extras.Controls.Add(c);
             }
             tips.SetToolTip(chkThreat, "Ticked (the default): SouthTray leaves NordVPN's Threat Protection as it is (web and file protection,\nscanners, ad and tracker blocking; also CyberSec). Switch its parts on or off in the NordVPN app.\nUnticked: SouthTray disables its service, ends its processes and switches it off in NordVPN's settings.\nTicked again: what SouthTray changed comes back.");
-            tips.SetToolTip(chkDarkWeb, "Ticked (the default): SouthTray leaves NordVPN's Dark Web Monitor as it is.\nUnticked: SouthTray switches it off in NordVPN's settings. It has no process of its own.\nTicked again: switched on again, if SouthTray had switched it off.");
+            tips.SetToolTip(chkDarkWeb, "Ticked (the default): SouthTray leaves NordVPN's Dark Web Monitor as it is.\nUnticked: SouthTray switches it off in NordVPN's settings. It has no process of its own.\nIt follows your Nord account: if it is on there, the NordVPN app switches it on again at its next start,\nand SouthTray tells you to switch it off in the app instead.\nTicked again: switched on again, if SouthTray had switched it off.");
             tips.SetToolTip(chkAnalytics, "Ticked: NordVPN's data consent stays as chosen in the NordVPN app.\nUnticked (the default): SouthTray sets it to \"essential only\" - what the most restrictive choice in the app stores -\nso that NordVPN's telemetry sends only the events it calls essential. Applies at NordVPN's next start.\nTicked again: the value from before comes back.");
             tips.SetToolTip(chkUpdater, "Ticked: NordVPN's updater service runs and updates NordVPN by itself, also while SouthTray is closed.\nUnticked (the default): SouthTray disables it and looks for NordVPN updates itself while it runs (\"Update NordVPN\") -\nwith SouthTray closed, NordVPN then gets no updates.");
             tips.SetToolTip(le, "Unticked extras are kept off by SouthTray (the first untick sets up its task: one administrator prompt).\nChanging NordVPN's settings restarts its service, so that happens only while the VPN is off (or with \"Apply now\").");
@@ -884,6 +884,8 @@ namespace SouthTray
             btnRefresh.Enabled = tray.Preferences.Peers.Count > 0 && st.Mesh;      // greyed, not hidden: the row keeps its height
             string note = tray.MessageNow();
             if (!busy && tray.Preferences.BypassProblem.Length > 0) note = "Routing file not applied. Fix bypass-networks.txt and reopen the panel. " + tray.Preferences.BypassProblem;
+            if (!busy && note.Length == 0 && tray.ExtrasFromAccount.Count > 0)
+                note = "On in your Nord account: " + ExtrasNames(tray.ExtrasFromAccount) + ". The NordVPN app switches it on again at each start, so SouthTray leaves it. Switch it off in the NordVPN app (Dark Web Monitor: its settings open Nord's account page).";
             if (!busy && note.Length == 0 && tray.ExtrasOn.Count > 0 && tray.ExtrasTaskReady && !st.NordTunnelUp && !tray.ExtrasSettingsAllowed())
                 note = "NordVPN switched on again: " + ExtrasNames(tray.ExtrasOn) + ". SouthTray changes NordVPN's settings at most once a day; change them in the NordVPN app.";
             if (!busy && note.Length == 0 && tray.ExtrasProblem.Length > 0)
