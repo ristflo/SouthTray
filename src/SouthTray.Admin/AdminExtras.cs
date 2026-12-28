@@ -5,49 +5,58 @@ using System.IO;
 
 namespace SouthTray
 {
-    // Each extra that SouthTray is to keep off (see NordExtras in Shared.cs):
+    // Each extra that SouthTray is to keep off (see src\SouthTray.Shared\NordExtras.cs):
     //   1. its service (Threat Protection, the updater): disabled first (so that nothing starts it again), then stopped;
-    //      its processes are ended only if it does not stop within 20 s. The start type before is remembered.
+    //      its process is ended only if it does not stop within 20 s. The start type before is remembered.
     //   2. its switches in NordVPN's settings (Threat Protection and its parts with CyberSec, Dark Web Monitor): set to
     //      off while nordvpn-service is stopped - the same restart as the reset -, each one that was on remembered. Not
-    //      while NordVPN's tunnel is connected (deferred: SouthTray asks again when the VPN is off).
+    //      while NordVPN's tunnel is connected or its app runs (deferred: SouthTray asks again).
     // Each extra that may run again: its service gets its start type back and its switches are switched on again - only
     // what SouthTray had changed.
-    // The last line in setup-southtray.log is "<date> <time>  extras finished (id <id>, <outcome>): ...", which SouthTray waits for.
+    // The last line in setup-southtray.log is "<date> <time>  extras finished (id <id>, <outcome>): ...", which SouthTray
+    // waits for; it reads it from the request's own file (RequestResult).
     static class AdminExtras
     {
         public enum Outcome { Ok, Deferred, Partial, Failed }
         static void Note(string text) { AdminSetup.Note("extras: " + text); }
         static void Finish(string id, Outcome o, string text)
         {
-            AdminSetup.Note("extras finished" + (id != null ? " (id " + id + ", " + o.ToString().ToLowerInvariant() + ")" : o == Outcome.Failed ? " with an error" : "") + ": " + text);
+            string line = "extras finished" + (id != null ? " (id " + id + ", " + o.ToString().ToLowerInvariant() + ")" : o == Outcome.Failed ? " with an error" : "") + ": " + text;
+            RequestResult.Write(id, line);
+            AdminSetup.Note(line);
         }
         static int Code(Outcome o) { return o == Outcome.Ok || o == Outcome.Deferred ? 0 : o == Outcome.Partial ? 3 : 1; }
 
         // --extras <wishes>: what the tray wants, e.g. "tp=0,dwm=0,upd=1,ana=0,vp=a,id=0123abcd"
         public static int Wishes(string text)
         {
-            Extra off, on; string protocol, id; bool allowSettings;
-            if (!NordExtras.ParseWishes(text, out off, out on, out protocol, out id, out allowSettings)) { Finish(null, Outcome.Failed, "not understood: \"" + text + "\""); return 2; }
-            return Apply(off, on, protocol, id, allowSettings);
+            NordExtras.Wish w = NordExtras.Wish.Parse(text);
+            if (w == null) { Finish(null, Outcome.Failed, "not understood: \"" + text.Replace('\r', ' ').Replace('\n', ' ') + "\""); return 2; }
+            return Apply(w);
         }
-        public static int Off() { return Apply(Extra.All, Extra.None, null, null); }     // --extras-off (by hand)
+        public static int Off() { return Apply(new NordExtras.Wish { Off = Extra.All }); }     // --extras-off (by hand)
 
-        // SouthTray reads this text from the helper file of 1.7 (see ResetSetup.HelperLevel): a helper with it recognizes
+        // SouthTray reads this text from the helper file of 1.7 (see HelperFile.Level): a helper with it recognizes
         // NordVPN's OpenVPN tunnel too (ServiceReset.TunnelConnected) and never restarts the service under a connected VPN
         const string TunnelCheckMarker = "tunnel check: NordLynx and OpenVPN adapters";
-        static int Apply(Extra off, Extra on, string protocol, string id, bool allowSettings = true)
+        static int Apply(NordExtras.Wish w)
         {
+            Extra off = w.Off, on = w.On; string protocol = w.Protocol, id = w.Id;
             if (!ServiceLock.Take(4 * 60000)) { Finish(id, Outcome.Failed, "not started - another change of NordVPN's services has been running for 4 minutes"); return 1; }
             List<string> done = new List<string>();
             Outcome outcome = Outcome.Ok;
             try
             {
+                // a request that waited while SouthTray was removed must not change anything again
+                if (id != null && !ExtrasTask.Ours) { Finish(id, Outcome.Failed, "not started - SouthTray's task was removed meanwhile"); return 1; }
+                string pending = PendingUpdate.Blocks();
+                if (pending.Length > 0) { Finish(id, Outcome.Deferred, "left for later: " + pending); return Code(Outcome.Deferred); }
+                PendingUpdate.Clean();
                 Note("wanted off: " + (off == Extra.None ? "nothing" : NordExtras.Names(off)) + (on == Extra.None ? "" : "; may run: " + NordExtras.Names(on)) + "; protocol: " + (protocol == null ? "unchanged" : NordExtras.ProtocolName(protocol)) +
                      "; " + TunnelCheckMarker + ": " + (ServiceReset.TunnelConnected() ? "connected" : "not connected"));
                 Step(done, ref outcome, delegate
                 {
-                    if ((off & Extra.ThreatProtection) != 0) { if (Stop(NordExtras.TpService, NordExtras.TpProcesses)) done.Add("Threat Protection service off"); }
+                    if ((off & Extra.ThreatProtection) != 0) { if (Stop(NordExtras.TpService)) done.Add("Threat Protection service off"); }
                     else if ((on & Extra.ThreatProtection) != 0 && RestoreService(NordExtras.TpService)) done.Add("Threat Protection service given back");
                 });
                 Step(done, ref outcome, delegate
@@ -55,7 +64,7 @@ namespace SouthTray
                     if ((off & Extra.Updater) != 0)
                     {
                         if (UpdateRunning()) { Note("a NordVPN update is being installed: the updater is left alone this time"); done.Add("updater left (an update runs)"); }
-                        else if (Stop(NordExtras.Updater, new string[] { NordExtras.UpdaterProcess })) done.Add("NordVPN's updater off");
+                        else if (Stop(NordExtras.Updater)) done.Add("NordVPN's updater off");
                     }
                     else if ((on & Extra.Updater) != 0 && RestoreService(NordExtras.Updater)) done.Add("NordVPN's updater given back");
                 });
@@ -76,7 +85,9 @@ namespace SouthTray
                     else if ((on & Extra.Analytics) != 0 && RestoreConsent()) done.Add("analytics consent given back");
                 });
                 // NordVPN's settings file: switches off, switches given back, the protocol
-                Outcome s = allowSettings ? Settings(off & (Extra.ThreatProtection | Extra.DarkWebMonitor), on & (Extra.ThreatProtection | Extra.DarkWebMonitor), protocol, done) : Outcome.Ok;
+                bool traffic = true;
+                Outcome s = w.AllowSettings ? Settings(off & ~w.Skip & (Extra.ThreatProtection | Extra.DarkWebMonitor), on & (Extra.ThreatProtection | Extra.DarkWebMonitor), protocol, done, ref traffic) : Outcome.Ok;
+                if (!traffic && s < Outcome.Partial) s = Outcome.Partial;            // the change itself is kept
                 if (s > outcome) outcome = s;
                 Finish(id, outcome, done.Count > 0 ? string.Join("; ", done.ToArray()) : "nothing to change");
                 return Code(outcome);
@@ -94,9 +105,10 @@ namespace SouthTray
         // The settings part, in one restart of nordvpn-service and one transaction (NordExtras.Edit). Deferred while
         // NordVPN's tunnel is connected, or when the settings cannot be read. Checked again with the service running:
         // what is not as asked makes the result partial. If the service does not run with the new settings, the files
-        // from before are put back.
-        static Outcome Settings(Extra off, Extra on, string protocol, List<string> done)
+        // from before are put back. traffic: false when nothing got through after the restart (which undoes nothing).
+        static Outcome Settings(Extra off, Extra on, string protocol, List<string> done, ref bool traffic)
         {
+            HelperFolder.Check();
             string problem;
             List<string> toFalse = NordExtras.SwitchesOn(off, out problem);
             List<string> toTrue = NordExtras.SwitchedOffBySouthTray(on);
@@ -117,22 +129,30 @@ namespace SouthTray
             if (problem.Length > 0) { Note("NordVPN's settings cannot be read or applied (" + problem + "): left as they are"); done.Add("settings left (cannot read them: " + problem + ")"); return Outcome.Deferred; }
             if (ServiceReset.TunnelConnected()) { Note("NordVPN's settings (" + what + ") left, because the VPN is connected"); done.Add("settings left (VPN connected)"); return Outcome.Deferred; }
             int changed = 0;
-            Dictionary<string, byte[]> originals = null;
-            ServiceReset.Result r = ServiceReset.Restart("extras", delegate { changed = NordExtras.Edit(toFalse, toTrue, protocolPending ? target : null, journal, out originals); });
+            Dictionary<string, byte[]> originals = null, after = null;
+            ServiceReset.Result r = ServiceReset.Restart("extras", delegate { changed = NordExtras.Edit(toFalse, toTrue, protocolPending ? target : null, journal, out originals, out after); });
+            if (r.Deferred) { Note("NordVPN's settings (" + what + ") left: " + r.Text); done.Add("settings left (" + r.Text + ")"); return Outcome.Deferred; }
             if (r.ChangeFailed)
             {
-                Note("NordVPN's settings NOT changed: " + r.Change);
-                done.Add("settings NOT changed (" + r.Change + ")");
+                Note("NordVPN's settings NOT changed: " + r.Change + "; " + r.Text);
+                done.Add("settings NOT changed (" + r.Change + ")" + (r.Running ? "" : "; NordVPN's service does NOT run"));
                 return Outcome.Failed;
             }
             if (!r.Running && originals != null && originals.Count > 0)
             {   // the service does not run with the changed settings: the files from before, and start it again
                 Note("nordvpn-service does not run after the change - putting the settings from before back");
-                ServiceReset.Result u = ServiceReset.Restart("extras undo", delegate { NordExtras.Restore(originals); journal.Undo(); });
-                done.Add("settings NOT changed (NordVPN's service did not run with them; " + (u.ChangeFailed ? "putting the old ones back FAILED: " + u.Change + " - a copy is in " + ResetPaths.SettingsBackup : "the old ones are back") + ")");
+                List<string> notBack = null;                     // null: putting back never began
+                ServiceReset.Result u = ServiceReset.Restart("extras undo", delegate { notBack = NordExtras.Restore(originals, after); if (notBack.Count == 0) journal.Undo(); }, true);
+                string text;
+                if (notBack != null && notBack.Count == 0) text = "the old ones are back" + (u.ChangeFailed ? ", but the record of changes is not (" + u.Change + ")" : "");
+                else text = "the old ones could NOT be put back: " + (notBack == null ? u.Change + " " + u.Text : string.Join("; ", notBack.ToArray())) + " - a copy is in " + NordExtras.KeepBackup();
+                if (!u.Running) text += "; NordVPN's service does NOT run";
+                Note(text);
+                done.Add("settings NOT changed (NordVPN's service did not run with them; " + text + ")");
                 return Outcome.Failed;
             }
             if (!r.Running) { done.Add("Service restart failed: " + r.Text); return Outcome.Failed; }
+            if (!r.Traffic) { traffic = false; done.Add("no traffic passes since the restart of NordVPN's service"); }
             List<string> wrong = NordExtras.NotAsWanted(toFalse, toTrue, protocolPending ? target : null);
             wrong.AddRange(journal.Verify(toTrue, protocolPending && giveBack));
             Note("NordVPN's settings: " + what + " (" + changed + " values); nordvpn-service restarted" + (r.Ok ? "" : " - see reset-nordvpn.log") + (wrong.Count > 0 ? "; NOT as asked: " + string.Join(", ", wrong.ToArray()) : ""));
@@ -156,14 +176,19 @@ namespace SouthTray
         }
         static void Save(Dictionary<string, int> s)
         {
-            if (s.Count == 0) { File.Delete(OldNames.StateFile); File.Delete(NordExtras.StateFile); return; }
+            NordExtras.OneRecordOnly();
+            // the record under the old name, which s was read from, takes the new name first: there is never a second one
+            if (NordExtras.Present(OldNames.StateFile)) File.Move(OldNames.StateFile, NordExtras.StateFile);
+            if (s.Count == 0) { File.Delete(NordExtras.StateFile); return; }
             List<string> l = new List<string>();
             foreach (KeyValuePair<string, int> kv in s) l.Add(kv.Key + "=" + kv.Value);
             string tmp = NordExtras.StateFile + ".new";
             File.WriteAllLines(tmp, l.ToArray());
             if (File.Exists(NordExtras.StateFile)) File.Replace(tmp, NordExtras.StateFile, null, true); else File.Move(tmp, NordExtras.StateFile);
-            try { File.Delete(OldNames.StateFile); } catch { }        // its entries are in the new one (State reads it while there is no new one)
         }
+#if OFFLINE_TESTS
+        internal static void SaveForTest(Dictionary<string, int> s) { Save(s); }
+#endif
 
         // a service SouthTray disabled gets its start type back (and is started if it started automatically)
         static bool RestoreService(string service)
@@ -208,13 +233,16 @@ namespace SouthTray
 
         // --extras-on, and removing SouthTray: everything SouthTray changed comes back - the services' start types (so that
         // NordVPN updates itself again), the data consent, the switches it switched off and the protocol from before.
-        // The settings only while NordVPN's VPN is off: otherwise Deferred, and the record stays for the next try.
+        // The settings only while NordVPN's VPN is off and its app closed: otherwise Deferred, and the record stays for the
+        // next try. No traffic afterwards does not count as a failure: everything is given back all the same.
         public static Outcome RestoreAll()
         {
             if (!ServiceLock.Take(4 * 60000)) { Note("on: another change of NordVPN's services has been running for 4 minutes - nothing given back"); return Outcome.Failed; }
             Outcome o = Outcome.Ok;
             try
             {
+                string pending = PendingUpdate.Blocks();
+                if (pending.Length > 0) { Note("on: left for later: " + pending); return Outcome.Deferred; }
                 NordExtras.State(true); // refuse cleanup on unreadable state
                 Dictionary<string, int> s = NordExtras.DisabledBySouthTray();
                 if (s.Count == 0) Note("on: SouthTray had disabled no service");
@@ -223,7 +251,8 @@ namespace SouthTray
                 // the protocol from before SouthTray's first change, if that was recorded (older versions did not)
                 bool before = NordExtras.ProtocolPending("auto");
                 List<string> done = new List<string>();
-                Outcome set = Settings(Extra.None, Extra.ThreatProtection | Extra.DarkWebMonitor, before ? "auto" : null, done);
+                bool traffic = true;
+                Outcome set = Settings(Extra.None, Extra.ThreatProtection | Extra.DarkWebMonitor, before ? "auto" : null, done, ref traffic);
                 if (done.Count > 0) Note("on: " + string.Join("; ", done.ToArray()));
                 if (set > o) o = set;
                 return o;
@@ -243,8 +272,9 @@ namespace SouthTray
             }
         }
 
-        // disabled, stopped, processes gone; true when anything had to be done
-        static bool Stop(string service, string[] processes)
+        // disabled and stopped; true when anything had to be done. Throws when it still runs afterwards. Only the service
+        // itself is stopped: a process that merely has the same name is not SouthTray's business
+        static bool Stop(string service)
         {
             if (!Exists(service)) return false;
             bool changed = false;
@@ -260,21 +290,11 @@ namespace SouthTray
                 sc.Refresh();
                 if (sc.Status != System.ServiceProcess.ServiceControllerStatus.Stopped)
                 {
-                    try { sc.Stop(); } catch { }
-                    try { sc.WaitForStatus(System.ServiceProcess.ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(20)); } catch { }
-                    sc.Refresh();
-                    Note(service + ": " + (sc.Status == System.ServiceProcess.ServiceControllerStatus.Stopped ? "stopped" : "did not stop within 20 s"));
+                    if (!ServiceReset.StopService(sc, service, 20, Note)) throw new InvalidOperationException(service + " is disabled, but still runs until Windows restarts");
+                    Note(service + ": stopped");
                     changed = true;
                 }
             }
-            foreach (string name in processes)
-                foreach (Process p in Process.GetProcessesByName(name))
-                {
-                    try { if (p.HasExited) continue; int id = p.Id; p.Kill(); p.WaitForExit(5000); Note("ended " + name + " (" + id + ")"); changed = true; }
-                    catch (InvalidOperationException) { }                // ended by itself in the meantime
-                    catch (Exception ex) { Note("could not end " + name + ": " + ex.Message); }
-                    finally { p.Dispose(); }
-                }
             return changed;
         }
 

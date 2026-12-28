@@ -23,6 +23,7 @@
     stamp) and says so. An unsigned archive is for manual development testing only.
       -Release                    every check must pass, otherwise nothing is published:
                                     - the sources are committed (no change to a tracked file), the commit is recorded
+                                    - they are the published ones: nothing marked as private, no default networks
                                     - signed by exactly that certificate, with a time stamp, signatures intact
                                     - the file versions of both exes and the manifests say <version>
                                     - the catalog is valid for the release files
@@ -50,11 +51,11 @@ $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $csc)) { throw ('The C# compiler of Windows was not found: ' + $csc) }
 
 # the manifests carry the version too: they must say the same as Shared.cs
-$version = [regex]::Match((Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Shared.cs') -Raw), 'const string Version = "(\d+\.\d+)"').Groups[1].Value
+$version = [regex]::Match((Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Shared.cs') -Raw), 'const string Version = "(\d+\.\d+\.\d+)"').Groups[1].Value
 if (-not $version) { throw 'AppInfo.Version not found in Shared.cs' }
 foreach ($m in 'SouthTray.manifest', 'SouthTray-admin.manifest') {
-    if ((Get-Content -LiteralPath (Join-Path $PSScriptRoot $m) -Raw) -notmatch ('assemblyIdentity version="' + [regex]::Escape($version) + '\.0\.0"')) {
-        throw ($m + ': the version in assemblyIdentity is not ' + $version + '.0.0 (AppInfo.Version in Shared.cs)')
+    if ((Get-Content -LiteralPath (Join-Path $PSScriptRoot $m) -Raw) -notmatch ('assemblyIdentity version="' + [regex]::Escape($version) + '\.0"')) {
+        throw ($m + ': the version in assemblyIdentity is not ' + $version + '.0 (AppInfo.Version in Shared.cs)')
     }
 }
 
@@ -82,6 +83,7 @@ if ($Release) {
     } finally { Pop-Location }
     if ($dirty.Count) { throw ('A release is built from committed sources only; changed: ' + (($dirty | ForEach-Object { $_.Substring(3) }) -join ', ')) }
     if (-not $commit) { throw 'The commit could not be read.' }
+    Assert-PublicSources $PSScriptRoot
 }
 
 $outputName = 'SouthTray-' + $version + $(if ($TestHooks) { '-test' } else { '' })
@@ -152,10 +154,10 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'LICENSE') -Destination (Join-Pa
 # the versions inside the exes
 foreach ($f in $exe, $admin) {
     $v = (Get-Item -LiteralPath $f).VersionInfo
-    if ($v.FileVersion -ne ($version + '.0.0')) { throw ((Split-Path -Leaf $f) + ': file version ' + $v.FileVersion + ', not ' + $version + '.0.0') }
+    if ($v.FileVersion -ne ($version + '.0')) { throw ((Split-Path -Leaf $f) + ': file version ' + $v.FileVersion + ', not ' + $version + '.0') }
 }
 $helperLevel = [regex]::Match([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Shared.cs')), 'const int HelperLevel = (\d+);').Groups[1].Value
-if (-not $helperLevel -or (Get-Item -LiteralPath $admin).VersionInfo.ProductVersion -ne ($version + '.0.0 helper-level ' + $helperLevel)) {
+if (-not $helperLevel -or (Get-Item -LiteralPath $admin).VersionInfo.ProductVersion -ne ($version + '.0 helper-level ' + $helperLevel)) {
     throw 'SouthTray-admin.exe product version disagrees with AppInfo.HelperLevel.'
 }
 if ($TestHooks) { Complete-DeveloperBuild; Write-Host 'Test build: for this PC only, not signed.'; return }
@@ -206,15 +208,28 @@ Needs
 
 Check the files before you start
   This release is signed with SouthTray's own (self-signed) certificate; SouthTray.cat lists the
-  hashes of all files in this folder and is signed too. In PowerShell, in this folder:
-      Get-AuthenticodeSignature .\SouthTray.exe, .\SouthTray-admin.exe, .\SouthTray.cat |
-          Format-Table Path, Status, @{n='Signer';e={$_.SignerCertificate.Thumbprint}}
+  hashes of all files in this folder and is signed too. Paste this into a PowerShell in this
+  folder (unpacked next to Install-SouthTray.ps1); it starts none of the files:
+
+      $pin = '__THUMBPRINT__'
+      $untrusted = ([ComponentModel.Win32Exception]::new(-2146762487)).Message.TrimEnd('. ')
+      foreach ($f in '.\SouthTray.exe', '.\SouthTray-admin.exe', '.\SouthTray.cat', '..\Install-SouthTray.ps1') {
+          $s = Get-AuthenticodeSignature $f; $c = $s.SignerCertificate
+          $chain = New-Object Security.Cryptography.X509Certificates.X509Chain
+          $chain.ChainPolicy.RevocationMode = 'NoCheck'
+          if ($c) { [void]$chain.Build($c) }
+          $rootOnly = $s.Status -in 'UnknownError', 'NotTrusted' -and "$($s.StatusMessage)".TrimEnd('. ') -eq $untrusted -and
+              $c.Subject -eq $c.Issuer -and $chain.ChainElements.Count -eq 1 -and "$($chain.ChainStatus.Status)" -eq 'UntrustedRoot'
+          $ok = $c -and $c.Thumbprint -eq $pin -and ($s.Status -eq 'Valid' -or $rootOnly)
+          [pscustomobject]@{ File = $f; Result = $(if ($ok) { 'ok' } else { 'STOP' }); Status = $s.Status; Message = $s.StatusMessage; Signer = $c.Thumbprint } | Format-List
+      }
       Test-FileCatalog -Path . -CatalogFilePath .\SouthTray.cat -FilesToSkip SouthTray.cat
-  The signer must be __THUMBPRINT__ for all three files, and the catalog must be "Valid".
-  "Status" is "Valid" where your PC trusts that certificate. Elsewhere it is "UnknownError" with
-  the message "A certificate chain processed, but terminated in a root certificate which is not
-  trusted by the trust provider": the files are unchanged, only the certificate is self-signed.
-  Any other status (such as "HashMismatch" or "NotSigned") or message means: stop.
+
+  Go on only if every file says "ok" and the last line says "Valid". At "STOP", or in doubt, do not
+  run anything. (The installer's line matters only if you use it.) "ok" means: signed by the
+  certificate __THUMBPRINT__, and Windows either trusts it on this PC
+  ("Valid") or finds nothing wrong except that this self-signed certificate is not a trusted root
+  here ("UnknownError" with exactly that message). You need not add it to a trust store.
   The SHA-256 of the zip is published with the release
   (SouthTray-<version>.sha256.txt). If anything differs, do not run it.
 
@@ -245,7 +260,10 @@ Use
     is routed past it), red connected but no traffic.
   - "Close the NordVPN app automatically" (on by default) ends the NordVPN app whenever it runs
     without a window, after checking that the VPN is settled and traffic passes. Every command
-    starts it in the background for a moment (30 to 40 seconds per action).
+    starts it in the background for a moment (30 to 40 seconds per action); NordVPN's own option
+    "start minimized" is on for that time, and then as it was.
+  - "Start with Windows": SouthTray brings Meshnet and the VPN back at sign-in. Meanwhile it keeps
+    NordVPN's own start at sign-in off, and gives it back when you untick this or remove SouthTray.
   - NordVPN shows its logo at every start of its app; SouthTray hides that window right away.
   - "NordVPN extras": a tick box each for Threat Protection (with CyberSec), Dark Web Monitor,
     NordVPN's updater and Analytics. Ticked, SouthTray leaves it as NordVPN has it; by default
@@ -262,8 +280,18 @@ default choices. Ticked again: what SouthTray changed
     (no click, mouse not over it) - also while SouthTray is working.
   - While it is closed, notifications at the bottom right show the connection: yellow while
     connecting, green for 2 seconds once connected, red when the connection broke or could not be
-    made. The red one stays until you click it.
+    made. The red one stays until you click it. Orange warns while a VPN you had connected is not
+    there yet, for example after a restart: until then traffic may go out without the VPN.
+  - "Block traffic while the VPN is interrupted" (off by default): from Connect to Disconnect, what
+    belongs into the tunnel may leave the PC only through it. If the VPN breaks or is being restored,
+    the PC is offline until it is back, or until you press "Allow traffic now" (notification or
+    window), "Disconnect", or exit SouthTray. Local and excluded networks, Meshnet and common
+    security tools stay reachable. Not covered: WSL and Hyper-V machines, the time after a restart
+    until SouthTray runs, and some name lookups. Needs one administrator prompt the first time (task "SouthTray block").
+    If SouthTray crashes, the block ends after two minutes; a restart of the PC always ends it.
   - A VPN connected by choice is connected again after a restart, with the same client and location.
+    If the connection is lost meanwhile, SouthTray sets it up again, at most once every 10 minutes. It leaves
+    that to the NordVPN app while the app runs, and does nothing if you disconnected in the app.
 
 Network use
   SouthTray checks whether traffic passes by opening a connection to www.microsoft.com,
@@ -288,7 +316,7 @@ OpenVPN instead of the NordVPN app ("Connect with: OpenVPN")
   - With "only": names are looked up outside the tunnel, IPv6 is not covered, and private networks
     (10.x, 172.16-31.x, 192.168.x) cannot be reached through NordVPN.
   - OpenVPN blocks nothing: if the server stops answering, traffic goes out directly until SouthTray
-    has connected again.
+    has connected again, unless "Block traffic while the VPN is interrupted" is ticked.
 
 Why the reset task
   While NordVPN connects, it blocks all other traffic. If a connection attempt gets stuck, the PC is
@@ -306,10 +334,13 @@ offline. SouthTray only ends it in a settled state.
 
 Remove
   SouthTray.exe --uninstall    (from a command prompt in this folder) gives back what SouthTray
-                              changed in NordVPN, removes the autostart entry, both tasks and the
+                              changed in NordVPN, removes the autostart entry, its tasks and the
                               helper in Program Files, and says which files of SouthTray are left
                               in this folder. If NordVPN's settings cannot be given back while the
                               VPN is connected, it says so: disconnect and run it again.
+                              If another copy of SouthTray or another Windows account may still use
+                              the tasks, they and the helper stay, and it says for whom;
+                              SouthTray.exe --uninstall --all removes them anyway.
                               OpenVPN, if SouthTray installed it, stays installed.
   Installed into Program Files: Install-SouthTray.ps1 -Uninstall instead.
 

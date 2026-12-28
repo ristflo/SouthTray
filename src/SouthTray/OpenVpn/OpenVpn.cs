@@ -18,10 +18,6 @@ namespace SouthTray
     {
         public const string ServiceName = OpenVpnSetup.ServiceName;
         public static readonly string Dir = Path.Combine(Paths.DataDirectory, "openvpn");
-        const string ConfigName = "southtray.ovpn";
-        // an openvpn started before the new name (NordTray) goes on with its old config until the next connection writes a new one
-        static string ConfigFile { get { string n = Path.Combine(Dir, ConfigName), old = Path.Combine(Dir, OldNames.Config); return !File.Exists(n) && File.Exists(old) ? old : n; } }
-        static string Candidate { get { return Path.Combine(Dir, "next.ovpn"); } }
         static string OwnerFile { get { return Path.Combine(Dir, "owner.id"); } }
         static string OwnedConfig(bool create)
         {
@@ -32,7 +28,11 @@ namespace SouthTray
                 throw new IOException("OpenVPN owner.id is unreadable. Check the session before connecting.");
             return "southtray-" + owner.ToString("N") + ".ovpn";
         }
+        // livePolicy: what the config of the running openvpn asks for. confirmed: it connected with that, and traffic passed
         static volatile string livePolicy, liveProtocol;
+        static volatile bool confirmed;
+        static volatile Parts live;                    // what that config was made from (null: started by another SouthTray process)
+        static volatile Parts made;                    // ... of the config made last, see MakeConfig and Start
         // the config openvpn runs with uses TCP (null: no config)
         public static bool? ConfigTcp
         {
@@ -83,13 +83,19 @@ namespace SouthTray
         {
             if (countryIds == null)
             {
-                Dictionary<string, int> d = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-                List<object> l = Json.Parse(Http("https://api.nordvpn.com/v1/servers/countries")) as List<object>;
-                if (l != null) foreach (object o in l) { Dictionary<string, object> c = Json.Obj(o); string n = Json.Str(c, "name"); int id; if (n.Length > 0 && int.TryParse(Json.Str(c, "id"), out id)) d[n] = id; }
+                Dictionary<string, int> d = CountryIds(Http("https://api.nordvpn.com/v1/servers/countries"));
+                if (d.Count == 0) return new List<string>();           // not kept: asked again next time
                 countryIds = d;
             }
             List<string> names = new List<string>(countryIds.Keys); names.Sort(StringComparer.CurrentCultureIgnoreCase);
             return names;
+        }
+        internal static Dictionary<string, int> CountryIds(string text)
+        {
+            Dictionary<string, int> d = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            List<object> l = Json.Parse(text) as List<object>;
+            if (l != null) foreach (object o in l) { Dictionary<string, object> c = Json.Obj(o); string n = Json.Str(c, "name"); int id; if (n.Length > 0 && int.TryParse(Json.Str(c, "id"), out id)) d[n] = id; }
+            return d;
         }
         public static List<OpenVpnServer> Recommend(Target t, int count, bool tcp)
         {
@@ -98,6 +104,7 @@ namespace SouthTray
             {
                 ApiCountries();
                 int id;
+                if (countryIds == null) throw new Exception("NordVPN's list of countries is empty at the moment. Try again later, or connect to the fastest server.");
                 if (!countryIds.TryGetValue(t.Value, out id)) throw new Exception("NordVPN's server list has no country \"" + t.Value + "\".");
                 url += "&filters%5Bcountry_id%5D=" + id;
             }
@@ -192,29 +199,67 @@ namespace SouthTray
         // Writes the config for one server. From NordVPN's file only the server's addresses (each an IPv4 address with a
         // port 1..65535), its CA certificate and its tls-auth key are taken, each checked and written anew; every other
         // line is fixed here, so nothing from a download can add scripts or options. The server's display name stays out.
-        public static string WriteConfig(OpenVpnServer s, Settings cfg, bool preview = false)
+        sealed class Parts { public string Host, Ca, Ta; public bool Tcp; public List<string> Remotes; }
+        // the config as text, for Start
+        public static string MakeConfig(OpenVpnServer s, Settings cfg)
         {
-            cfg.RequireRoutes();
-            bool tcp = cfg.OpenVpnTcp;
+            Parts p = Fetch(s, cfg.OpenVpnTcp);
+            string text = Build(p, cfg);
+            made = p;
+            return text;
+        }
+        // only to look at ("--do ovpn-config"): no connection is ever made from this file
+        public static string WritePreview(OpenVpnServer s, Settings cfg)
+        {
+            string text = Build(Fetch(s, cfg.OpenVpnTcp), cfg), file = Path.Combine(Dir, "preview.ovpn");
+            Directory.CreateDirectory(Dir);
+            WriteWhole(file, text);
+            return file;
+        }
+        static Parts Fetch(OpenVpnServer s, bool tcp)
+        {
             if (!Regex.IsMatch(s.Host, "^[a-z0-9-]+\\.nordvpn\\.com$")) throw new Exception("not a NordVPN server name: " + s.Host);
             string ovpn = Http("https://downloads.nordcdn.com/configs/files/ovpn_" + (tcp ? "tcp" : "udp") + "/servers/" + s.Host + (tcp ? ".tcp.ovpn" : ".udp.ovpn"));
             string ca, ta;
             try { ca = CleanCertificates(Block(ovpn, "ca")); ta = CleanStaticKey(Block(ovpn, "tls-auth")); }
             catch { ca = null; ta = null; }
             if (ca == null || ta == null) throw new Exception("NordVPN's config for " + s.Host + " is not in the expected form.");
+            List<string> remotes = Remotes(ovpn);
+            if (remotes.Count == 0 && ValidIp(s.Ip)) remotes.Add(s.Ip + (tcp ? " 443" : " 1194"));
+            if (remotes.Count == 0) throw new Exception("NordVPN's config for " + s.Host + " names no server address.");
+            return new Parts { Host = s.Host, Tcp = tcp, Remotes = remotes, Ca = ca, Ta = ta };
+        }
+        static List<string> Remotes(string config)
+        {
             List<string> remotes = new List<string>();
-            foreach (Match m in Regex.Matches(ovpn, @"^[ \t]*remote[ \t]+(\d{1,3}(?:\.\d{1,3}){3})[ \t]+(\d{1,5})[ \t]*\r?$", RegexOptions.Multiline))
+            foreach (Match m in Regex.Matches(config, @"^[ \t]*remote[ \t]+(\d{1,3}(?:\.\d{1,3}){3})[ \t]+(\d{1,5})[ \t]*\r?$", RegexOptions.Multiline))
             {
                 int port = int.Parse(m.Groups[2].Value);
                 string r = m.Groups[1].Value + " " + port;
                 if (ValidIp(m.Groups[1].Value) && port >= 1 && port <= 65535 && !remotes.Contains(r)) remotes.Add(r);
             }
             if (remotes.Count > 8) remotes.RemoveRange(8, remotes.Count - 8);
-            if (remotes.Count == 0 && ValidIp(s.Ip)) remotes.Add(s.Ip + (tcp ? " 443" : " 1194"));
-            if (remotes.Count == 0) throw new Exception("NordVPN's config for " + s.Host + " names no server address.");
-
+            return remotes;
+        }
+        // The same checked values from a config SouthTray wrote before; null when it is not one. Nothing else in the file counts.
+        static Parts Reread(string config)
+        {
+            Match host = Regex.Match(config, @"^verify-x509-name ([a-z0-9-]+\.nordvpn\.com) name\r?$", RegexOptions.Multiline), proto = Regex.Match(config, @"^proto (tcp-client|udp)\r?$", RegexOptions.Multiline);
+            string ca, ta;
+            try { ca = CleanCertificates(Block(config, "ca")); ta = CleanStaticKey(Block(config, "tls-auth")); }
+            catch { return null; }
+            List<string> remotes = Remotes(config);
+            if (!host.Success || !proto.Success || ca == null || ta == null || remotes.Count == 0) return null;
+            return new Parts { Host = host.Groups[1].Value, Tcp = proto.Groups[1].Value == "tcp-client", Remotes = remotes, Ca = ca, Ta = ta };
+        }
+        // the one place a config is put together, for a new connection and for a route change
+        static string Build(Parts p, Settings cfg)
+        {
+            cfg.RequireRoutes();
+            RequireUsableRoutes(cfg);
+            bool tcp = p.Tcp; List<string> remotes = p.Remotes;
             StringBuilder b = new StringBuilder();
-            b.Append("# written by SouthTray for ").Append(s.Host).Append(" (").Append(tcp ? "TCP" : "UDP").Append(") - rewritten at every connection\n");
+            b.Append("# written by SouthTray for ").Append(p.Host).Append(" (").Append(tcp ? "TCP" : "UDP").Append(") - rewritten at every connection\n");
             b.Append("client\ndev tun\ndisable-dco\nproto ").Append(tcp ? "tcp-client" : "udp").Append('\n');
             // The adapter's address and DNS through OpenVPN's Interactive Service instead of the TAP driver's DHCP: only then
             // does openvpn give the "dns" lines to the service, which turns them into NRPT rules (in DHCP mode it only sets
@@ -226,16 +271,33 @@ namespace SouthTray
             // a clean exit logs out at the server, so the session does not count against the device limit (UDP only: over
             // TCP the server notices the end by itself, and openvpn refuses the option there)
             if (!tcp) b.Append("explicit-exit-notify 1\n");
-            b.Append("verify-x509-name ").Append(s.Host).Append(" name\nremote-cert-tls server\nauth-user-pass\n");
+            b.Append("verify-x509-name ").Append(p.Host).Append(" name\nremote-cert-tls server\nauth-user-pass\n");
             b.Append("data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-256-CBC\ndata-ciphers-fallback AES-256-CBC\nauth SHA512\n");
             // 3 would write every management command, the username included, into openvpn.log; 4 only while debugging
-            b.Append(File.Exists(Path.Combine(Dir, "debug")) ? "verb 4\n" : "verb 2\n");
+            b.Append(Debugging ? "verb 4\n" : "verb 2\n");
             b.Append(BypassLines(cfg, remotes));
-            b.Append("key-direction 1\n<ca>\n").Append(ca).Append("\n</ca>\n<tls-auth>\n").Append(ta).Append("\n</tls-auth>\n");
-            Directory.CreateDirectory(Dir);
-            string file = preview ? Path.Combine(Dir, "preview.ovpn") : Candidate;
-            WriteWhole(file, b.ToString());
-            return file;
+            b.Append("key-direction 1\n<ca>\n").Append(p.Ca).Append("\n</ca>\n<tls-auth>\n").Append(p.Ta).Append("\n</tls-auth>\n");
+            return b.ToString();
+        }
+        // more in openvpn.log and in SouthTray's log: only in a test build, and only while the file openvpn\debug exists
+        public static bool Debugging
+        {
+            get
+            {
+#if TESTHOOKS
+                return File.Exists(Path.Combine(Dir, "debug"));
+#else
+                return false;
+#endif
+            }
+        }
+        // With "everything except the ticked networks", NordVPN's DNS servers must stay in the tunnel: a ticked network that
+        // contains one would send every name lookup out directly. Said before anything is disconnected.
+        public static void RequireUsableRoutes(Settings cfg)
+        {
+            if (cfg.OnlyListed) return;
+            foreach (RouteEntry e in Ticked(cfg)) foreach (string n in e.Networks) foreach (string ip in TunnelTest)
+                if (Inside(ip, n)) throw new InvalidOperationException("The ticked entry \"" + e.Name + "\" cannot be used: its network " + n + " contains " + ip + ", NordVPN's DNS server, which has to stay in the tunnel. Untick it, or give it a smaller network.");
         }
 
         // What goes into the tunnel and what does not. One block in the config, marked by "# bypass: <key>", so that it can be
@@ -383,7 +445,7 @@ namespace SouthTray
                 b.Append("route ").Append(n.Substring(0, slash)).Append(' ').Append(MaskOf(int.Parse(n.Substring(slash + 1)))).Append(" net_gateway\n");
             }
             // Names: NordVPN's DNS, through the tunnel. A DNS server without "resolve-domains" becomes a catch-all NRPT rule
-            // (OpenVPN's Interactive Service, see "ip-win32 netsh" in WriteConfig), so Windows asks no other adapter's DNS
+            // (OpenVPN's Interactive Service, see "ip-win32 netsh" in Build), so Windows asks no other adapter's DNS
             // servers - those of the network one is on are private addresses outside the tunnel, and the network would see
             // every name. The service adds an exception for the DNS domain of each connected adapter (a campus network's
             // own domain, campus.example.org say), answered by that adapter's DNS servers, so that its internal names resolve.
@@ -405,6 +467,22 @@ namespace SouthTray
         public static string AppliedBypass()
         {
             return Running ? livePolicy ?? "" : "";
+        }
+        // openvpn connected with that bypass and traffic was seen to pass (by this process, or by the one that started it)
+        public static bool PolicyConfirmed { get { return Running && confirmed; } }
+        public static void ConfirmPolicy()
+        {
+            lock (gate)
+            {
+                if (!Running) return;
+                confirmed = true;
+                try
+                {
+                    string[] l = File.ReadAllLines(SessionFile);
+                    if (l.Length > Verified && l[0] == pid.ToString() && l[Verified] != "verified") { l[Verified] = "verified"; WriteWhole(SessionFile, string.Join("\n", l)); }
+                }
+                catch (Exception ex) { Log.Write("OpenVPN session record not updated: " + ex.Message); }
+            }
         }
 
         internal static string ConfigPolicy(string candidate)
@@ -438,6 +516,8 @@ namespace SouthTray
                 if (first == RouteStatus.Tunnel || second == RouteStatus.Tunnel) return RouteStatus.Tunnel;
                 return first == second ? first : RouteStatus.Unknown;
             }
+            // NordVPN's DNS servers have to be reached through the tunnel as well, whatever an address on the internet does
+            foreach (string ip in TunnelTest) if (Nord.Route(ip, true, false) == RouteStatus.Outside) return RouteStatus.Outside;
             string destination = ProbeDestination(applied);
             return destination == null ? RouteStatus.Unknown : Nord.Route(destination, true, false);
         }
@@ -459,24 +539,25 @@ namespace SouthTray
             }
             return false;
         }
-        // replaces the bypass block of the config; openvpn reads it at its next start (see Coordinator.ApplyOpenVpnBypass)
+        // The config for the same server with the current bypass (see Coordinator.ApplyOpenVpnBypass), put together anew from
+        // what the running one was made from: remembered, or read from this folder's own config and checked as strictly as
+        // NordVPN's file. null: neither is there - connect anew.
         public static string RewriteBypass(Settings cfg)
         {
-            List<string> keep = new List<string>(), remotes = new List<string>();
-            string verb = File.Exists(Path.Combine(Dir, "debug")) ? "verb 4" : "verb 2";      // see WriteConfig
-            foreach (string l in File.ReadAllText(ConfigFile).Replace("\r", "").Split('\n'))
-                if (l.StartsWith("verb ")) keep.Add(verb);
-                else if (!l.StartsWith("route ") && !l.StartsWith("dns ") && !l.StartsWith("pull-filter ") && !l.StartsWith("# bypass: "))
-                {
-                    keep.Add(l);
-                    if (l.StartsWith("remote ")) remotes.Add(l.Substring(7).Trim());
-                }
-            int at = keep.FindIndex(delegate(string l) { return l.StartsWith("key-direction"); });
-            if (at < 0) throw new Exception("The OpenVPN config has an unexpected form.");
-            keep.Insert(at, BypassLines(cfg, remotes).TrimEnd('\n'));
-            WriteWhole(Candidate, string.Join("\n", keep.ToArray()));
-            return Candidate;
+            Parts p = live;
+            if (p == null)
+            {
+                string own = OwnedConfig(false), file = Path.Combine(Dir, own);
+                if (own.Length > 0 && File.Exists(file)) p = Reread(File.ReadAllText(file));
+            }
+            if (p == null) return null;
+            string text = Build(p, cfg);
+            made = p;
+            return text;
         }
+#if OFFLINE_TESTS
+        internal static string RebuildForTest(string config, Settings cfg) { Parts p = Reread(config); return p == null ? null : Build(p, cfg); }
+#endif
 
         // ---- the running openvpn.exe
         static readonly object gate = new object();
@@ -583,17 +664,67 @@ namespace SouthTray
                 return started <= 0 || observed == 0 || observed == started;
             }
         }
-        public static string SavedSessionStatus()
+        // The record of the running openvpn, session.dat, one value a line: process id, management port, management password
+        // (DPAPI), start time (UTC ticks), program, bypass, protocol; since 1.16 also "verified" or "" (see ConfirmPolicy), the
+        // folder it was written in, and the sign-in. A copy of the folder has the record too, but not the right to that openvpn.
+        const int Verified = 7, Origin = 8, SignIn = 9;
+        static int OwnSignIn() { using (Process me = Process.GetCurrentProcess()) return me.SessionId; }
+        // null: this copy wrote the record; otherwise why not. command: the process's command line, asked for only when needed
+        internal static string Foreign(string[] record, string dir, int signIn, string ownConfig, Func<string> command)
         {
+            if (record.Length > SignIn)
+            {
+                if (!ResetPaths.SamePath(record[Origin], dir)) return "it belongs to the copy in " + record[Origin];
+                if (record[SignIn] != signIn.ToString()) return "it belongs to another sign-in";
+            }
+            string cmd = command() ?? "";
+            if (cmd.Length == 0) return record.Length > SignIn ? null : "its command line cannot be read";
+            // the config's name holds this folder's owner.id
+            if (IsSouthTrayCommand(cmd) && ownConfig.Length > 0 && cmd.IndexOf("--config \"" + ownConfig + "\" ", StringComparison.OrdinalIgnoreCase) >= 0) return null;
+            return "it was started with another configuration";
+        }
+        static string commandOf; static string commandText;           // asked once for each process
+        static string CommandLine(int id, long started)
+        {
+            string key = id + ":" + started;
+            if (commandOf == key) return commandText;
+            string text = "";
             try
             {
-                string[] record = File.ReadAllLines(SessionFile);
-                int id; long start;
-                if (record.Length < 5 || !int.TryParse(record[0], out id) || !long.TryParse(record[3], out start) ||
-                    start <= 0 || id <= 0) return "unverified";
-                if (!MayStillRun(id, start)) return "ended";
-                return ResetPaths.SamePath(record[4], Exe) && Ours(id, start) ? "running" : "unverified";
+                using (System.Management.ManagementObjectSearcher q = new System.Management.ManagementObjectSearcher("SELECT CommandLine FROM Win32_Process WHERE ProcessId = " + id))
+                using (System.Management.ManagementObjectCollection found = q.Get())
+                    foreach (System.Management.ManagementBaseObject o in found) using (o) text = o["CommandLine"] as string ?? "";
             }
+            catch (Exception ex) { Log.Write("command line of openvpn " + id + " not readable: " + ex.Message); }
+            if (text.Length > 0) { commandText = text; commandOf = key; }
+            return text;
+        }
+        static string foreignSaid = "";
+        // "ended", "running" (this copy's), or "unverified": something may run that is not certainly this copy's
+        static string StatusOf(string[] record)
+        {
+            int id; long start;
+            if (record.Length < 5 || !int.TryParse(record[0], out id) || !long.TryParse(record[3], out start) || start <= 0 || id <= 0) return "unverified";
+            if (!MayStillRun(id, start)) return "ended";
+            if (!ResetPaths.SamePath(record[4], Exe) || !Ours(id, start)) return "unverified";
+            string foreign = Foreign(record, Dir, OwnSignIn(), OwnedConfig(false), delegate { return CommandLine(id, start); });
+            if (foreign == null) return "running";
+            if (foreignSaid != id + foreign) { foreignSaid = id + foreign; Log.Write("OpenVPN session " + id + " not taken over: " + foreign); }
+            return "unverified";
+        }
+        // Before anything is disconnected for a new connection: no openvpn may run that could be another copy's
+        public static void RequireKnownSessions()
+        {
+            lock (gate)
+            {
+                if (pid <= 0 && SavedSessionStatus() == "unverified") throw new InvalidOperationException("An OpenVPN session of another copy, or one that cannot be verified, may still run. Disconnect it in the copy that started it.");
+                FindLeftovers();
+                if (uncertainOwner) throw new InvalidOperationException("Another or unverified OpenVPN session exists. Close it in its originating copy first.");
+            }
+        }
+        public static string SavedSessionStatus()
+        {
+            try { return StatusOf(File.ReadAllLines(SessionFile)); }
             catch (FileNotFoundException) { return "ended"; }
             catch (DirectoryNotFoundException) { return "ended"; }
             catch { return "unverified"; }
@@ -753,22 +884,24 @@ namespace SouthTray
                 try
                 {
                     if (!File.Exists(SessionFile)) { if (pid > 0 && MayStillRun(pid, pidStart)) return; if (mgmt != null) { mgmt.Close(); mgmt = null; } pid = 0; pidStart = 0; LetGo(); return; }
-                    // session.dat: process id, management port, management password (DPAPI), start time (UTC ticks), program
-                    string[] l = File.ReadAllLines(SessionFile);
+                    string[] l = File.ReadAllLines(SessionFile);       // see StatusOf
                     int p, port; long started = 0;
                     if (l.Length < 3 || !int.TryParse(l[0], out p) || !int.TryParse(l[1], out port) || port < 1 || port > 65535) return;
                     if (l.Length < 5 || !long.TryParse(l[3], out started) || started <= 0) return;
                     if (l.Length >= 5 && !ResetPaths.SamePath(l[4], Exe)) { Log.Write("OpenVPN session of another openvpn.exe (" + l[4] + ") - not attached"); return; }
-                    if (!Ours(p, started)) { if (mgmt != null) { mgmt.Close(); mgmt = null; } pid = 0; pidStart = 0; LetGo(); return; }
-                    if (p == pid && mgmt != null && mgmt.IsOpen) return;
-                    if (p != pid) stoppedOnPurpose = false;            // another openvpn than the one stopped last
+                    string status = StatusOf(l);
+                    if (status == "unverified") return;                // whatever is held stays held
+                    if (status == "ended") { if (mgmt != null) { mgmt.Close(); mgmt = null; } pid = 0; pidStart = 0; confirmed = false; live = null; LetGo(); return; }
+                    if (l.Length > Verified && l[Verified] == "verified") { if (p == pid) confirmed = true; } else if (p != pid) confirmed = false;
+                    string[] now = Credentials(cfg);
+                    if (p == pid && mgmt != null && mgmt.IsOpen) { mgmt.SetCredentials(now[0], now[1]); return; }
+                    if (p != pid) { stoppedOnPurpose = false; live = null; confirmed = l.Length > Verified && l[Verified] == "verified"; }            // another openvpn than the one stopped last
                     livePolicy = l.Length >= 7 ? l[5] : null;
                     liveProtocol = l.Length >= 7 ? l[6] : null;
                     pid = p; pidStart = started != 0 ? started : StartTicks(p);
                     if (!Hold(p, started)) Log.Write("openvpn " + p + ": no handle - recognised by its path and start time");
                     if (mgmt != null) mgmt.Close();
-                    string[] cred = Credentials(cfg);
-                    mgmt = new OpenVpnManagementConnection(port, Unprotect(l[2]), cred[0], cred[1], p);
+                    mgmt = new OpenVpnManagementConnection(port, Unprotect(l[2]), now[0], now[1], p);
                     mgmt.Open(1500);
                 }
                 catch (Exception ex) { Log.Write("OpenVPN session not readable: " + ex.Message); }
@@ -842,29 +975,29 @@ namespace SouthTray
             int port = ((IPEndPoint)l.LocalEndpoint).Port; l.Stop(); return port;
         }
 
-        public static void Start(string config, string user, string pass)
+        // candidate: the text of a config from MakeConfig or RewriteBypass
+        public static void Start(string candidate, string user, string pass)
         {
             lock (gate)
             {
                 if (string.IsNullOrEmpty(user) || string.IsNullOrEmpty(pass))
                     throw new InvalidOperationException("Enter service credentials before restarting OpenVPN.");
-                string candidate = File.ReadAllText(config);
                 string policy = ConfigPolicy(candidate);
+                Directory.CreateDirectory(Dir);
                 string ownedName = OwnedConfig(true);
                 FindLeftovers();
                 if (uncertainOwner) throw new Exception("Another or unverified OpenVPN session exists. Close it in its originating copy first.");
                 if (!StopLocked()) throw new Exception("An OpenVPN process may still be running. Resolve it before reconnecting.");
                 if (uncertainOwner) throw new Exception("Could not verify other OpenVPN sessions.");
                 WriteWhole(Path.Combine(Dir, ownedName), candidate);
-                WriteWhole(Path.Combine(Dir, ConfigName), candidate);
-                livePolicy = policy;
+                livePolicy = policy; confirmed = false; live = made;
                 liveProtocol = candidate.Contains("\nproto tcp") ? "tcp" : "udp";
                 int port = FreePort(); string pw = RandomPassword();
                 string options = "--config \"" + ownedName + "\" --log \"" + Path.GetFileName(LogFile) + "\" --management 127.0.0.1 " + port + " stdin --management-hold --management-query-passwords";
                 startedAt = DateTime.Now;
                 try
                 {
-                    int id = StartViaService(Path.GetDirectoryName(config), options, pw + "\n");
+                    int id = StartViaService(Dir, options, pw + "\n");
                     // the service (checked in StartViaService) says which process it started: held from here on
                     long created = StartTicks(id);
                     if (!Hold(id, created))
@@ -877,7 +1010,7 @@ namespace SouthTray
                     if (!mgmt.Open(8000)) Log.Write("OpenVPN management interface not reachable yet");
                     // written only now, so that another SouthTray process (the tray, while "--do" runs) attaches only after this one
                     WriteWhole(SessionFile, string.Join("\n", new string[] { id.ToString(), port.ToString(), Protect(pw),
-                        pidStart.ToString(), Exe, livePolicy, liveProtocol }));
+                        pidStart.ToString(), Exe, livePolicy, liveProtocol, "", Dir, OwnSignIn().ToString() }));
                 }
                 catch (Exception ex)
                 {   // Retain verified ownership if termination fails.
@@ -890,7 +1023,9 @@ namespace SouthTray
                     if (mgmt != null) { mgmt.Close(); mgmt = null; }
                     LetGo(); pid = 0; pidStart = 0; stoppedOnPurpose = true;
                     try { File.Delete(SessionFile); } catch { }
-                    EndLeftoversLocked();                       // also one the service started without SouthTray learning its id
+                    // also one the service started without SouthTray learning its id; it may still be on its way when the
+                    // service did not answer in time
+                    for (int i = 0; EndLeftoversLocked() == 0 && ex is TimeoutException && i < 5; i++) Thread.Sleep(2000);
                     throw;
                 }
             }
@@ -931,7 +1066,7 @@ namespace SouthTray
             else if (MayStillRun(id, started)) return false;
             if (mgmt != null) { mgmt.Close(); mgmt = null; }
             LetGo(); pid = 0; pidStart = 0;
-            livePolicy = liveProtocol = null;
+            livePolicy = liveProtocol = null; confirmed = false; live = null;
             if (File.Exists(SessionFile)) File.Delete(SessionFile);
             EndLeftoversLocked();
             return LeftoverCount == 0;

@@ -40,17 +40,29 @@ namespace SouthTray
     //      starts it in the background); NordVPN's own start at sign-in is disabled while SouthTray starts with Windows.
     // 1.15 a switch the NordVPN app takes back from the Nord account (Dark Web Monitor) is noticed right after SouthTray
     //      switched it off: SouthTray leaves it and says to switch it off in the app, instead of restarting the service daily.
+    // 1.16.0 first version with three numbers. Fixes from a review: the helper never ends the NordVPN app and reports a reset as
+    //      done only when the service
+    //      stopped, runs again and traffic passes; tasks of older helpers are renewed before they are used; NordVPN's
+    //      settings, routes and OpenVPN sessions are checked more strictly before they are changed or taken over. The NordVPN
+    //      app's "start minimized" and its start at sign-in are given back (AppStart); removing one copy leaves the shared
+    //      tasks to the others. A notification warns while a VPN that was connected by choice is not there yet;
+    //      on request, traffic that belongs into the tunnel is blocked meanwhile.
     // Keep SouthTray.manifest and SouthTray-admin.manifest in step (Build-SouthTrayPortable.ps1 checks it).
     static class AppInfo
     {
-        public const string Version = "1.15";
-        public const string FileVersion = Version + ".0.0";
+        public const string Version = "1.16.0";          // major.minor.patch, see RELEASING.md
+        public const string FileVersion = Version + ".0";      // Windows wants four numbers
         // What the helper (SouthTray-admin.exe) can do, as a number in its product version ("helper-level 5"), so that the
         // tray can tell without starting it. 1 extras with analytics, 2 NordVPN's protocol, 3 the tunnel check for
         // NordVPN's OpenVPN adapter, 4 request ids with a result, "--setup-extras", NordVPN's settings at known keys only,
         // switches given back, one service change at a time. 5 records changes per profile and supports service-only work.
-        public const int HelperLevel = 5;
-        public const string HelperLevelText = "helper-level 5";
+        // 6 never ends the NordVPN app, starts the service again whatever goes wrong, leaves out the switches it is told to
+        // ("skip="), and writes each result into a file of its own.
+        // 7 blocks traffic outside the tunnel ("--block").
+        public const int HelperLevel = 7;
+        public const string HelperLevelText = "helper-level 7";
+        // the lowest level whose reset and extras may be started at all: older ones can end the app while it connects
+        public const int SafeLevel = 6;
     }
 
     // The program's names up to 1.10, when it was called NordTray. An installation from then is taken over: its settings, log and

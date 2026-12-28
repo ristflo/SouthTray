@@ -25,10 +25,11 @@ namespace SouthTray
         readonly Label lblState = new Label(), lblDetail = new Label(), lblSelf = new Label(), lblPeers = new Label(), lblStatus = new Label();
         readonly Button btnToggle = new Button(), btnConnect = new Button();
         readonly ComboBox cbWhere = new ComboBox();
-        readonly CheckBox chkMesh = new CheckBox(), chkClose = new CheckBox(), chkAuto = new CheckBox();
+        readonly CheckBox chkMesh = new CheckBox(), chkClose = new CheckBox(), chkAuto = new CheckBox(), chkBlock = new CheckBox();
         readonly CheckBox chkThreat = new CheckBox(), chkDarkWeb = new CheckBox(), chkUpdater = new CheckBox(), chkAnalytics = new CheckBox();     // NordVPN's extras: ticked = may run
         readonly Button btnAnalysis = new Button();
-        string action = "";                    // what the button in the box under the status line does, see RefreshView
+        string action = "", actionShown = "";  // what the button in the box under the status line does, see RefreshView
+        string resetAction = "";               // what the reset button does, as its caption says (Tray.ResetAction)
         readonly ListView lvPeers = new ListView();
         readonly Button btnOpenApp = new Button(), btnExit = new Button(), btnRefresh = new Button(), btnReset = new Button(), btnAction = new Button();
         // under the status line: what needs doing, with its button ("Action needed" in amber when only the user can do it)
@@ -76,7 +77,10 @@ namespace SouthTray
         readonly TableLayoutPanel ovpnBox = new TableLayoutPanel();
         readonly System.Windows.Forms.Timer bypassDelay = new System.Windows.Forms.Timer();     // see the bypass check boxes
         readonly System.Windows.Forms.Timer switchDelay = new System.Windows.Forms.Timer();     // see SwitchSoon
-        void SwitchSoon() { if (filling) return; switchDelay.Stop(); switchDelay.Start(); }
+        // what was saved when the first change was made: if another process ("--do") changes that before the switch, its choice counts
+        string switchFrom = "";
+        string SavedChoice { get { return tray.Preferences.Last + "|" + tray.Preferences.Client; } }
+        void SwitchSoon() { if (filling) return; if (!switchDelay.Enabled) switchFrom = SavedChoice; switchDelay.Stop(); switchDelay.Start(); }
         // closes by itself after 10 s without use (no click, no key, the mouse not over it)
         readonly System.Windows.Forms.Timer idle = new System.Windows.Forms.Timer();
         DateTime lastUse = DateTime.Now;
@@ -132,9 +136,10 @@ namespace SouthTray
             {
                 if (filling) return;
                 string c = rbOvpn.Checked ? "openvpn" : "nordvpn";
-                if (c == tray.Preferences.Client) return;
-                tray.Preferences.Client = c;
-                if (!tray.State.HasTunnel && !OpenVpn.Running) tray.Preferences.Save();
+                if (c == (tray.Preferences.OpenVpnMode ? "openvpn" : "nordvpn")) return;
+                // connected: only tried until the switch has begun, so that a cancelled question leaves the working client
+                if (tray.State.HasTunnel || OpenVpn.Running) tray.Preferences.Trying = c == tray.Preferences.Client ? "" : c;
+                else { tray.Preferences.Trying = ""; tray.Preferences.Client = c; tray.Preferences.Save(); }
                 Log.Write("client: " + c);
                 RefreshView(); SwitchSoon();
             };
@@ -273,16 +278,20 @@ namespace SouthTray
             tips.SetToolTip(chkMesh, "Changes the Meshnet setting of the NordVPN app and lets the app apply it.\nTakes about 20 seconds.");
             chkClose.CheckedChanged += delegate { if (!filling) { tray.Preferences.CloseNordApp = chkClose.Checked; tray.Preferences.Save(); Log.Write("close the NordVPN app automatically: " + (chkClose.Checked ? "yes" : "no")); } };
             chkAuto.Text = "Start with Windows"; chkAuto.AutoSize = true; chkAuto.Margin = new Padding(0, 0, 0, 2);
+            tips.SetToolTip(chkAuto, "SouthTray brings Meshnet and the VPN back at sign-in. Meanwhile it keeps NordVPN's own start\nat sign-in off, and gives it back when this is unticked.");
             chkAuto.CheckedChanged += delegate
             {
                 if (filling) return;
-                try { Autostart.Enabled = chkAuto.Checked; } catch (Exception ex) { tray.Message = ex.Message; }
+                try { Autostart.Enabled = chkAuto.Checked; tray.AutostartChanged(); } catch (Exception ex) { tray.Message = ex.Message; }
                 try { envAutostart = Autostart.Enabled; } catch { }
                 RefreshView();
             };
+            chkBlock.Text = "Block traffic while the VPN is interrupted"; chkBlock.AutoSize = true; chkBlock.Margin = new Padding(0, 0, 0, 2);
+            tips.SetToolTip(chkBlock, "After you connected, what belongs into the tunnel may leave this PC only through it. While the VPN is\ninterrupted or being restored, the PC is offline until it is back, or until you press \"" + Tray.AllowCaption + "\"\nor Disconnect. Local and excluded networks and security tools stay reachable. Programs may have to\nconnect again afterwards. WSL and Hyper-V machines are not blocked. Needs SouthTray running, and one administrator prompt the first time.");
+            chkBlock.CheckedChanged += delegate { if (!filling) tray.BlockChosen(chkBlock.Checked); };
             // NordVPN's extras: ticked = SouthTray leaves it as NordVPN has it (and gives back what it changed); unticked = SouthTray
-            // keeps it off (disables its service, ends its processes, switches it off in NordVPN's settings). All ticked by
-            // default: SouthTray changes nothing in NordVPN until one is unticked; the first untick sets up the task for it.
+            // keeps it off (disables and stops its service, switches it off in NordVPN's settings). By default Threat Protection
+            // and Dark Web Monitor are ticked, NordVPN's updater and analytics are not. The task for it is set up on request.
             // header: the explanation, and on the right the analysis of NordVPN's load
             TableLayoutPanel extrasHead = new TableLayoutPanel(); extrasHead.AutoSize = true; extrasHead.ColumnCount = 2; extrasHead.Dock = DockStyle.Fill; extrasHead.Margin = new Padding(0, 4, 0, 1);
             extrasHead.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f)); extrasHead.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -297,7 +306,11 @@ namespace SouthTray
                 c.CheckedChanged += delegate
                 {
                     if (filling) return;
-                    tray.Preferences.AllowThreat = chkThreat.Checked; tray.Preferences.AllowDarkWeb = chkDarkWeb.Checked; tray.Preferences.AllowUpdater = chkUpdater.Checked; tray.Preferences.AllowAnalytics = chkAnalytics.Checked; tray.Preferences.Save();
+                    tray.Preferences.AllowThreat = chkThreat.Checked; tray.Preferences.AllowDarkWeb = chkDarkWeb.Checked; tray.Preferences.AllowUpdater = chkUpdater.Checked; tray.Preferences.AllowAnalytics = chkAnalytics.Checked;
+                    // ticked: what came back on by itself is no longer a question
+                    Predicate<string> stillOff = delegate(string k) { return (NordExtras.Of(new string[] { k }) & tray.Preferences.KeepOff) != 0; };
+                    tray.Preferences.AccountSwitches = tray.Preferences.AccountSwitches.FindAll(stillOff); tray.Preferences.SwitchWatch = tray.Preferences.SwitchWatch.FindAll(stillOff);
+                    tray.Preferences.Save();
                     Log.Write("NordVPN extras kept off by SouthTray: " + (tray.Preferences.KeepOff == Extra.None ? "none" : NordExtras.Names(tray.Preferences.KeepOff)));
                     // the helper is needed for an extra to keep off, or for one ticked again that SouthTray had changed
                     bool needed = tray.Preferences.KeepOff != Extra.None || NordExtras.State().Count > 0;
@@ -313,7 +326,7 @@ namespace SouthTray
             tips.SetToolTip(chkAnalytics, "Ticked: NordVPN's data consent stays as chosen in the NordVPN app.\nUnticked (the default): SouthTray sets it to \"essential only\" - what the most restrictive choice in the app stores -\nso that NordVPN's telemetry sends only the events it calls essential. Applies at NordVPN's next start.\nTicked again: the value from before comes back.");
             tips.SetToolTip(chkUpdater, "Ticked: NordVPN's updater service runs and updates NordVPN by itself, also while SouthTray is closed.\nUnticked (the default): SouthTray disables it and looks for NordVPN updates itself while it runs (\"Update NordVPN\") -\nwith SouthTray closed, NordVPN then gets no updates.");
             tips.SetToolTip(le, "Unticked extras are kept off by SouthTray (the first untick sets up its task: one administrator prompt).\nChanging NordVPN's settings restarts its service, so that happens only while the VPN is off (or with \"Apply now\").");
-            root.Controls.Add(chkClose); root.Controls.Add(chkAuto); root.Controls.Add(extrasHead); root.Controls.Add(extras);
+            root.Controls.Add(chkClose); root.Controls.Add(chkAuto); root.Controls.Add(chkBlock); root.Controls.Add(extrasHead); root.Controls.Add(extras);
             // the status line, and under it the box with what needs doing and its button. One area of fixed height: the
             // window keeps its size whether either is shown, the button always sits at the same place; text that does
             // not fit ends in "..." and is shown whole as the tool tip.
@@ -329,9 +342,12 @@ namespace SouthTray
             actionBox.Controls.Add(lblAction); actionBox.Controls.Add(actionButtons);       // added last = docked first: the button row at the bottom
             btnAction.Click += delegate
             {
-                if (action == "setup" || action == "tasks" || action == "conflict") tray.SetupReset();
+                if (action == "blocked") tray.AllowTraffic();
+                else if (action == "blocksetup") tray.SetUpBlock();
+                else if (action == "setup" || action == "tasks" || action == "conflict") tray.SetupReset();
                 else if (action == "helper") tray.UpdateHelper("SouthTray keeps the unticked NordVPN extras off with its helper, which runs with administrator rights through a scheduled task " + (ExtrasTask.Exists ? "that is older than this SouthTray." : "that is not set up yet."));
-                else if (action == "resetnow" || action == "pipes") tray.ManualReset();
+                else if (action == "resetnow") tray.DoReset(resetAction);
+                else if (action == "pipes") tray.ResetNord();
                 else if (action == "extras") tray.RunExtras(true);
                 else if (action == "leftover") tray.EndLeftovers();
                 else if (action == "update") tray.UpdateNordVpnAsk();
@@ -351,21 +367,13 @@ namespace SouthTray
                 try
                 {
                     if (!Nord.Installed) return;
-                    // not running: "start minimized" off first, else the app would only go to the tray (an app that already
-                    // runs opens its window either way). Skipped while an action works on the app.
-                    if (Nord.TakeAppControl(0))
-                    {
-                        try { if (Nord.WindowedStart()) Log.Write("NordVPN app: \"start minimized\" switched off before opening it"); }
-                        catch (Exception ex) { Log.Write("NordVPN app: \"start minimized\" not checked: " + ex.Message); }
-                        finally { Nord.ReleaseAppControl(); }
-                    }
-                    using (Process.Start(Paths.NordExe)) { }
-                    Hide();
+                    if (Nord.OpenForUser()) Hide();
+                    else { tray.Message = "SouthTray is working with the NordVPN app right now. Open it again in a moment."; RefreshView(); }
                 }
                 catch (Exception ex) { tray.Message = ex.Message; RefreshView(); }
             };
             btnReset.Text = "Reset connection"; btnReset.AutoSize = true; btnReset.Margin = new Padding(8, 0, 0, 0); btnReset.Anchor = AnchorStyles.Left;
-            btnReset.Click += delegate { if (tray.ResetReady || OpenVpn.Running) tray.ManualReset(); else tray.SetupReset(); };
+            btnReset.Click += delegate { tray.DoReset(resetAction); };
             resetTips = tips;
             btnExit.Text = "Exit"; btnExit.AutoSize = true; btnExit.Margin = Padding.Empty; btnExit.Anchor = AnchorStyles.Right;
             btnExit.Click += delegate { tray.Quit(); };
@@ -378,7 +386,6 @@ namespace SouthTray
             {
                 b.AutoSize = true; b.AutoSizeMode = AutoSizeMode.GrowAndShrink; b.MinimumSize = new Size(0, 26); b.Padding = new Padding(6, 0, 6, 0); b.UseVisualStyleBackColor = true;
             }
-            tips.SetToolTip(btnReset, "Press when the VPN is stuck or nothing gets through - SouthTray also does it by itself after about a minute.\nRestarts NordVPN's service: the tunnel goes, the PC gets its normal network back, the VPN is disconnected afterwards.");
             KeyDown += delegate(object s, KeyEventArgs e) { if (e.KeyCode == Keys.Escape) Hide(); };
             // behaves like a flyout: closes when another window is used, also while an action runs (a notification shows that
             // then, see Tray.UpdateNotices). Only a question of its own keeps it open - but not in front, see LeaveFront.
@@ -392,6 +399,12 @@ namespace SouthTray
             {
                 if (cbWhere.DroppedDown || cbProtocol.DroppedDown || tray.Busy) return;     // try again at the next tick
                 switchDelay.Stop();
+                if (SavedChoice != switchFrom && (tray.State.HasTunnel || OpenVpn.Running))
+                {
+                    Log.Write("the change in the window was dropped: another SouthTray action chose something else meanwhile");
+                    tray.Preferences.Trying = ""; FillLocations(null); RefreshView();
+                    return;
+                }
                 Choice c = cbWhere.SelectedItem as Choice;
                 if (c != null) tray.ApplyChoices(c.Target);
             };
@@ -647,6 +660,7 @@ namespace SouthTray
         public void ShowNearTray()
         {
             CreateControl();
+            if (!switchDelay.Enabled) FillLocations(null);             // the saved location, which "--do" may have changed
             ReloadBypass();
             RefreshView();
             Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
@@ -700,7 +714,7 @@ namespace SouthTray
         {
             bool busy = tray.Busy; NetState st = tray.State;
             btnExit.Enabled = !busy;
-            bool bad = st.HasTunnel && tray.Unhealthy, past = st.RouteWarning && !bad;
+            bool stale = tray.Stale && st.HasTunnel, bad = st.HasTunnel && tray.Unhealthy, past = (st.RouteWarning || stale) && !bad;
             bool ovpnMode = tray.Preferences.OpenVpnMode, ovpnRunning = st.OpenVpnState.Length > 0;
             string where = tray.WhereText("");
             Insights w = tray.Where;
@@ -711,7 +725,7 @@ namespace SouthTray
                 lblState.Text = "No traffic";
                 lblDetail.Text = "The tunnel is up, but nothing gets through" + (st.SelectiveRouting ? " it." : ".");
             }
-            else if (past) { lblState.Text = "Tunnel up"; lblDetail.Text = st.RouteMessage; }
+            else if (past) { lblState.Text = st.Changing ? "Connecting" : "Tunnel up"; lblDetail.Text = stale ? tray.StaleText : st.RouteMessage; }
             else
             {
                 lblState.Text = st.HasTunnel ? "Connected" : ovpnRunning ? "OpenVPN: " + st.OpenVpnState.ToLowerInvariant() : "Not connected";
@@ -722,7 +736,7 @@ namespace SouthTray
                 else if (st.NordTunnelUp) lblDetail.Text = "through NordVPN";
                 else if (left > 0) lblDetail.Text = "an openvpn left behind may carry the traffic";
                 else if (!ovpnMode && !Nord.Installed) lblDetail.Text = "NordVPN is not installed";
-                else lblDetail.Text = "traffic goes out directly";
+                else lblDetail.Text = tray.TrafficText;
             }
             // the client and protocol: while connected what carries the tunnel (green), otherwise what connects next (grey)
             string via, viaTip; bool live = st.HasTunnel || ovpnRunning;
@@ -748,21 +762,24 @@ namespace SouthTray
             if (lblVia.Text != via) lblVia.Text = via;
             bool connecting = live && !st.HasTunnel;          // openvpn runs, but has no connection (yet)
             if (connecting) viaTip = "OpenVPN runs but is not connected (" + st.OpenVpnState.ToLowerInvariant() + ").";
-            if (past) { connecting = true; viaTip = st.RouteMessage; }
+            if (past) { connecting = true; viaTip = stale ? tray.StaleText : st.RouteMessage; }
             Color viaBack = bad ? Color.FromArgb(253, 222, 222) : connecting ? Color.FromArgb(255, 241, 204) : live ? Color.FromArgb(218, 242, 224) : SystemColors.ControlLight;
             Color viaFore = bad ? Color.FromArgb(160, 30, 30) : connecting ? Color.FromArgb(130, 60, 0) : live ? Color.FromArgb(20, 100, 45) : SystemColors.GrayText;
             if (lblVia.BackColor != viaBack) lblVia.BackColor = viaBack;
             if (lblVia.ForeColor != viaFore) lblVia.ForeColor = viaFore;
             if (actionTips != null && actionTips.GetToolTip(lblVia) != viaTip) actionTips.SetToolTip(lblVia, viaTip);
-            string resetText = tray.ResetReady ? "Reset connection" : "Set up reset";
-            if (btnReset.Text != resetText)
+            // caption, tool tip and what a click does come from one place (Tray.ResetAction)
+            if (resetAction != tray.ResetAction)
             {
-                btnReset.Text = resetText;
-                if (resetTips != null) resetTips.SetToolTip(btnReset, tray.ResetReady
-                    ? "Press when the VPN is stuck or nothing gets through - SouthTray also does it by itself after about a minute.\nRestarts NordVPN's service: the tunnel goes, the PC gets its normal network back, the VPN is disconnected afterwards."
+                resetAction = tray.ResetAction;
+                btnReset.Text = resetAction == "openvpn" ? "Reconnect OpenVPN" : resetAction == "nord" ? "Reset connection" : "Set up reset";
+                if (resetTips != null) resetTips.SetToolTip(btnReset, resetAction == "openvpn"
+                    ? "Press when nothing gets through OpenVPN: ends openvpn, which takes its routes back, and connects again.\nNordVPN's service and Meshnet are left alone."
+                    : resetAction == "nord"
+                    ? "Press when the VPN is stuck or nothing gets through.\nRestarts NordVPN's service: the tunnel goes, the PC gets its normal network back, the VPN stays disconnected afterwards.\nSouthTray also does it by itself, and connects again if the VPN was connected from here: after about 40 seconds without traffic,\n2 minutes while the NordVPN app runs, 5 minutes when the local network does not answer either."
                     : "Sets up the scheduled task that restarts NordVPN's service when the VPN is stuck.\nAsks for administrator rights once.");
             }
-            btnReset.Visible = Nord.Installed; btnReset.Enabled = !busy;
+            btnReset.Visible = Nord.Installed || resetAction == "openvpn"; btnReset.Enabled = !busy;
             // the one thing that needs doing now, in the box under the status line, with its button. "Action needed" (amber)
             // only for what SouthTray cannot do without the user.
             bool extrasPending = tray.ExtrasTaskReady && tray.ExtrasOn.Count > 0 && st.NordTunnelUp && !switchDelay.Enabled;     // not while a switch is due: it applies them
@@ -770,10 +787,13 @@ namespace SouthTray
             bool needSetup = !tray.ResetReady && tray.ResetChecked && Nord.Installed && !conflict;
             bool ovpnTrouble = OpenVpn.Running && !st.NordTunnelUp;      // the OpenVPN client: its reset needs no task
             string act = "";
-            if (bad && (tray.ResetReady || ovpnTrouble)) act = "resetnow";
+            bool notBlocked = tray.Preferences.BlockInterrupted && tray.BlockProblem.Length > 0;
+            if (tray.Blocked) act = "blocked";
+            else if (bad && (tray.ResetReady || ovpnTrouble)) act = "resetnow";
             else if (left > 0) act = "leftover";
             else if (conflict) act = "conflict";
             else if (needSetup) act = "setup";
+            else if (notBlocked) act = "blocksetup";
             else if (tray.HelperNeeded && Nord.Installed) act = "helper";
             else if (extrasPending) act = "extras";
             else if (tray.ResetReady && tray.ResetOutdated.Length > 0 && Nord.Installed) act = "tasks";
@@ -782,40 +802,45 @@ namespace SouthTray
             string actText = "";
             switch (act)
             {
-                case "resetnow": actText = ovpnTrouble ? "Nothing gets through OpenVPN. SouthTray reconnects it by itself within about a minute, or now with:"
-                                                       : "Nothing gets through the VPN. SouthTray resets the connection by itself within about a minute, or now with:"; break;
+                case "blocked": actText = "The VPN is not connected. Until it is, its traffic is blocked on this PC."; break;
+                case "blocksetup": actText = "Traffic is NOT blocked while the VPN is interrupted: " + tray.BlockProblem + "."; break;
+                case "resetnow": actText = ovpnTrouble ? "Nothing gets through OpenVPN. SouthTray reconnects it by itself in a while, or now with:"
+                                                       : "Nothing gets through the VPN. SouthTray resets the connection by itself in a while (up to 2 minutes while the NordVPN app runs), or now - the VPN then stays disconnected - with:"; break;
                 case "leftover": actText = left + " openvpn process" + (left == 1 ? "" : "es") + " of earlier attempts still run" + (left == 1 ? "s" : "") + " without control and may carry this PC's traffic. Connecting with OpenVPN also ends " + (left == 1 ? "it." : "them."); break;
-                case "setup": actText = "Action needed: press \"Set up reset\" once (one administrator prompt). Without it SouthTray cannot free the network when the VPN gets stuck."; break;
+                case "setup": actText = "Action needed: press \"Set up reset\" once (one administrator prompt). Until then SouthTray cannot reset a stuck VPN."; break;
                 case "conflict": actText = tray.ResetProblem + ". SouthTray leaves it alone, so it cannot free the network when the VPN gets stuck."; break;
                 case "helper": actText = "SouthTray needs a current extras task for this account" +
                                          ": " + (tray.Preferences.KeepOff != Extra.None ? NordExtras.Names(tray.Preferences.KeepOff) + " " + (tray.Preferences.KeepOff == Extra.ThreatProtection || tray.Preferences.KeepOff == Extra.DarkWebMonitor || tray.Preferences.KeepOff == Extra.Updater || tray.Preferences.KeepOff == Extra.Analytics ? "is" : "are") + " not kept off until it is set up." : "what SouthTray changed is not given back until it is set up."); break;
                 case "extras": actText = "Applied when the VPN is off: " + ExtrasNames(tray.ExtrasOn) + ". Or now, about a minute without VPN:"; break;
                 case "tasks": actText = "The reset task works, but should be renewed (one administrator prompt): " + tray.ResetOutdated + "."; break;
                 case "update": actText = "NordVPN " + tray.UpdateVersion + " is available (installed: " + NordFeed.Installed + ")."; break;
-                case "pipes": actText = "NordVPN's service holds " + tray.Pipes + " leftover connections from earlier app runs. A reset clears them" + (st.NordTunnelUp || st.Mesh ? " (VPN and Meshnet go off briefly)." : "."); break;
+                case "pipes": actText = "NordVPN's service holds " + tray.Pipes + " leftover connections from earlier app runs. A restart of the service clears them" + (st.NordTunnelUp ? "; the VPN is disconnected by it and stays so." : st.Mesh ? "; Meshnet goes off briefly." : "."); break;
             }
             string actTip = act == "extras" ? actText + "\nNordVPN's service restarts for it: the VPN is disconnected and connected again." : actText;
             if (actionTips != null && actionTips.GetToolTip(lblAction) != actTip) actionTips.SetToolTip(lblAction, actTip);
-            if (act != action)
+            string shown = act == "resetnow" ? act + resetAction : act;
+            if (shown != actionShown)
             {
-                action = act;
-                btnAction.Text = act == "resetnow" ? "Reset connection now" : act == "leftover" ? "End now" : act == "setup" ? "Set up reset" : act == "conflict" ? "Details" : act == "helper" ? "Set up (administrator)" : act == "extras" ? "Apply now (VPN reconnects)" : act == "tasks" ? "Renew tasks (administrator)" :
-                                 act == "update" ? "Update NordVPN to " + tray.UpdateVersion : act == "pipes" ? "Reset connection" : "";
-                if (actionTips != null) actionTips.SetToolTip(btnAction, act == "setup" ? "Sets up the reset task with the helper of this SouthTray.\nAsks for administrator rights once. Also sets up the extras task when required by your choices."
+                action = act; actionShown = shown;
+                btnAction.Text = act == "blocked" ? Tray.AllowCaption : act == "blocksetup" ? "Set up (administrator)" : act == "resetnow" ? (ovpnTrouble ? "Reconnect OpenVPN now" : "Reset connection now") : act == "leftover" ? "End now" : act == "setup" ? "Set up reset" : act == "conflict" ? "Details" : act == "helper" ? "Set up (administrator)" : act == "extras" ? "Apply now (VPN reconnects)" : act == "tasks" ? "Renew tasks (administrator)" :
+                                 act == "update" ? "Update NordVPN to " + tray.UpdateVersion : act == "pipes" ? "Restart NordVPN's service" : "";
+                if (actionTips != null) actionTips.SetToolTip(btnAction, act == "blocked" ? "Lets traffic out without the VPN, until the VPN is connected again." : act == "blocksetup" ? "Sets up SouthTray's helper and its task for the block.\nAsks for administrator rights once."
+                    : act == "setup" ? "Sets up the reset task with the helper of this SouthTray.\nAsks for administrator rights once. Also sets up the extras task when required by your choices."
                     : act == "helper" ? "Sets up SouthTray's helper and its task for NordVPN's extras.\nAsks for administrator rights once."
                     : act == "tasks" ? "Sets up the tasks again with the helper of this SouthTray and removes the old helper.\nAsks for administrator rights once."
                     : act == "conflict" ? "What the task of that name runs, and what to do about it."
                     : act == "extras" ? "Disconnects the VPN, changes NordVPN's settings (its service restarts), connects again.\nAbout a minute without VPN."
                     : act == "leftover" ? "Ends these openvpn processes; OpenVPN's service takes back their routes.\nTraffic then goes out directly, until you connect again."
                     : act == "update" ? "Downloads NordVPN's installer from its update server, checks its signature and installs it.\nAsks for administrator rights once."
+                    : act == "resetnow" && ovpnTrouble ? "Ends openvpn, which takes its routes back, and connects again."
                     : "Restarts NordVPN's service: the tunnel goes, the PC gets its normal network back.");
-                bool urgent = act == "setup" || act == "resetnow" || act == "leftover" || act == "conflict";
+                bool urgent = act == "blocked" || act == "blocksetup" || act == "setup" || act == "resetnow" || act == "leftover" || act == "conflict";
                 actionBox.BackColor = urgent ? Color.FromArgb(255, 241, 204) : SystemColors.ControlLight;
                 lblAction.ForeColor = urgent ? Color.FromArgb(130, 60, 0) : SystemColors.ControlText;
                 lblAction.Font = urgent ? lblVia.Font : Font;
             }
             if (lblAction.Text != actText) lblAction.Text = actText;
-            actionBox.Visible = act.Length > 0 && !busy; btnAction.Enabled = !busy;
+            actionBox.Visible = act.Length > 0 && (!busy || act == "blocked"); btnAction.Enabled = act == "blocked" ? tray.CanAllow : !busy;
             btnToggle.Text = "Disconnect"; btnToggle.Visible = st.HasTunnel || ovpnRunning; btnToggle.Enabled = !busy;
             btnConnect.Text = st.HasTunnel ? "Reconnect" : "Connect"; btnConnect.Enabled = !busy && (ovpnMode || Nord.Installed); cbWhere.Enabled = !busy;
             dot.Invalidate();
@@ -861,6 +886,7 @@ namespace SouthTray
             chkThreat.Checked = tray.Preferences.AllowThreat; chkDarkWeb.Checked = tray.Preferences.AllowDarkWeb; chkUpdater.Checked = tray.Preferences.AllowUpdater; chkAnalytics.Checked = tray.Preferences.AllowAnalytics;
             chkThreat.Enabled = chkDarkWeb.Enabled = chkUpdater.Enabled = chkAnalytics.Enabled = !busy;
             chkAuto.Checked = envAutostart;
+            chkBlock.Checked = tray.Preferences.BlockInterrupted; chkBlock.Enabled = !busy;
             filling = false;
             lblSelf.Text = tray.MeshSetting == null ? "not set up in the NordVPN app" : st.Mesh ? "this PC: " + (tray.Preferences.Self.Length > 0 ? tray.Preferences.Self + "  " : "") + st.MeshIp : "off";
 
@@ -885,7 +911,10 @@ namespace SouthTray
             string note = tray.MessageNow();
             if (!busy && tray.Preferences.BypassProblem.Length > 0) note = "Routing file not applied. Fix bypass-networks.txt and reopen the panel. " + tray.Preferences.BypassProblem;
             if (!busy && note.Length == 0 && tray.ExtrasFromAccount.Count > 0)
-                note = "On in your Nord account: " + ExtrasNames(tray.ExtrasFromAccount) + ". The NordVPN app switches it on again at each start, so SouthTray leaves it. Switch it off in the NordVPN app (Dark Web Monitor: its settings open Nord's account page).";
+                note = "Turned on again after SouthTray had switched it off: " + ExtrasNames(tray.ExtrasFromAccount) + ", probably from your Nord account. SouthTray leaves it. Switch it off in the NordVPN app (Dark Web Monitor: its settings open Nord's account page).";
+            // openvpn runs with other networks than the ones ticked: a change that failed, or that waits
+            if (!busy && note.Length == 0 && !bypassDelay.Enabled && st.OpenVpnTunnelUp && OpenVpn.AppliedBypass().Length > 0 && OpenVpn.AppliedBypass() != OpenVpn.BypassKey(tray.Preferences))
+                note = "The networks ticked here are not in effect yet: OpenVPN still runs with the ones from before. Reconnect to apply them.";
             if (!busy && note.Length == 0 && tray.ExtrasOn.Count > 0 && tray.ExtrasTaskReady && !st.NordTunnelUp && !tray.ExtrasSettingsAllowed())
                 note = "NordVPN switched on again: " + ExtrasNames(tray.ExtrasOn) + ". SouthTray changes NordVPN's settings at most once a day; change them in the NordVPN app.";
             if (!busy && note.Length == 0 && tray.ExtrasProblem.Length > 0)

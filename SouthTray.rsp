@@ -20,10 +20,13 @@ Analysis.cs
 Shared.cs
 SouthTray.cs
 src\SouthTray.Shared\Authenticode.cs
+src\SouthTray.Shared\BlockScope.cs
+src\SouthTray.Shared\HelperFolder.cs
 src\SouthTray.Shared\JsonScan.cs
 src\SouthTray.Shared\NordExtras.cs
 src\SouthTray.Shared\NordFeed.cs
 src\SouthTray.Shared\OpenVpnSetup.cs
+src\SouthTray.Shared\PendingUpdate.cs
 src\SouthTray.Shared\ProfileJournal.cs
 src\SouthTray.Shared\SafeHttp.cs
 src\SouthTray.Shared\ScheduledTasks.cs
@@ -36,8 +39,10 @@ src\SouthTray\Configuration\Json.cs
 src\SouthTray\Configuration\Paths.cs
 src\SouthTray\Configuration\Settings.cs
 src\SouthTray\ConnectionCoordinator.cs
+src\SouthTray\Networking\AppStart.cs
 src\SouthTray\Networking\NetState.cs
 src\SouthTray\Networking\Nord.cs
+src\SouthTray\Networking\TrafficBlock.cs
 src\SouthTray\OpenVpn\OpenVpn.cs
 src\SouthTray\OpenVpn\OpenVpnManagementConnection.cs
 src\SouthTray\OpenVpn\OpenVpnServer.cs

@@ -68,6 +68,21 @@ namespace SouthTray
     // A portable copy finds its settings in its own folder; otherwise they are copied from the old folder, which stays.
     static class TakeOver
     {
+        // Why the old settings are not here yet ("" when there is nothing to take over). Until then nothing is written in
+        // their place: a file with default settings would look like finished work at the next start.
+        public static volatile string Unfinished = "";
+        // Whole files or none, settings.txt last: when that is there, everything is.
+        internal static void Copy(string old, string dir)
+        {
+            foreach (string f in new string[] { "bypass-networks.txt", "settings.txt" })
+            {
+                string from = Path.Combine(old, f), to = Path.Combine(dir, f), tmp = to + ".takeover";
+                if (!File.Exists(from) || File.Exists(to)) continue;
+                Directory.CreateDirectory(dir);
+                File.Copy(from, tmp, true);
+                File.Move(tmp, to);
+            }
+        }
         public static void Settings()
         {
             try
@@ -84,18 +99,12 @@ namespace SouthTray
                 {
                     if (!File.Exists(Path.Combine(old, "settings.txt")) || Paths.Portable && Paths.DataDirectory == Path.GetDirectoryName(Paths.Self)) continue;
                     // Session files belong to the copy that launched OpenVPN.
-                    foreach (string f in new string[] { "bypass-networks.txt", "settings.txt" })
-                    {
-                        string from = Path.Combine(old, f), to = Path.Combine(Paths.DataDirectory, f);
-                        if (!File.Exists(from) || File.Exists(to)) continue;
-                        Directory.CreateDirectory(Path.GetDirectoryName(to));
-                        File.Copy(from, to);
-                    }
+                    Copy(old, Paths.DataDirectory);
                     Log.Write("settings taken over from " + old + " (the program was called " + OldNames.App + " before)");
                     return;
                 }
             }
-            catch (Exception ex) { Log.Write("settings of the old copy not taken over: " + ex.Message); }
+            catch (Exception ex) { Unfinished = "the settings of the old copy (" + OldNames.App + ") could not be taken over: " + ex.Message + " Start SouthTray again to retry"; Log.Write(Unfinished); }
         }
         // The old autostart entry becomes this copy's when it started a copy in this very folder, or one that is gone
         public static void Autostart()

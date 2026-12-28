@@ -9,21 +9,26 @@ namespace SouthTray
     // They look like those of CopyFixPaste (its FlashNotificationWindow): a rounded box in a muted, slightly see-through
     // colour with a short semibold text, 20 px from the corner of the work area. They never take the focus. Yellow while
     // connecting, green for two seconds once connected, red for a connection that broke - that one stays until clicked.
-    enum NoticeKind { Wait, Done, Problem }
+    // Orange with a warning sign while a VPN that the user counts on is not there yet.
+    enum NoticeKind { Wait, Done, Problem, Warning }
     sealed class Notice : Form
     {
         public const int DoneMs = 2000;                        // how long CopyFixPaste shows a success
-        const float Edge = 20, MinW = 200, MaxW = 380, PadX = 12, PadY = 10, Radius = 8, TextPx = 12, Gap = 8, CrossBox = 18;
-        string text = ""; NoticeKind kind; Rectangle area; bool placed;
+        const float Edge = 20, MinW = 200, MaxW = 380, PadX = 12, PadY = 10, Radius = 8, TextPx = 12, Gap = 8, CrossBox = 18, SignBox = 24, ButtonH = 24;
+        string text = "", button = ""; RectangleF buttonAt; NoticeKind kind; Rectangle area; bool placed;
         readonly System.Windows.Forms.Timer close = new System.Windows.Forms.Timer();
-        public Action Clicked;
+        public Action Clicked, ButtonClicked;
 
         public Notice()
         {
             FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None;
             Text = "SouthTray"; Cursor = Cursors.Hand;
             close.Tick += delegate { close.Stop(); Vanish(); };
-            MouseClick += delegate { if (Clicked != null) Clicked(); };
+            MouseClick += delegate(object s, MouseEventArgs e)
+            {
+                Action what = button.Length > 0 && buttonAt.Contains(e.Location) ? ButtonClicked : Clicked;
+                if (what != null) what();
+            };
         }
         protected override bool ShowWithoutActivation { get { return true; } }
         protected override CreateParams CreateParams
@@ -39,11 +44,13 @@ namespace SouthTray
 
         public NoticeKind Kind { get { return kind; } }
         public string ShownText { get { return Visible ? text : ""; } }
+        public string ShownButton { get { return Visible ? button : ""; } }
         // shows the text (or changes it); ms: closes by itself after that time, 0: stays
-        public void Set(string newText, NoticeKind newKind, int ms, int above)
+        // newButton: the caption of a button below the text ("": none), see ButtonClicked
+        public void Set(string newText, NoticeKind newKind, int ms, int above, string newButton = "")
         {
-            if (Visible && newText == text && newKind == kind && ms == 0) { Place(above); return; }
-            text = newText; kind = newKind;
+            if (Visible && newText == text && newKind == kind && newButton == button && ms == 0) { Place(above); return; }
+            text = newText; kind = newKind; button = newButton;
             if (!placed) { placed = true; area = AreaInUse(); }
             close.Stop();
             Draw(above);
@@ -69,19 +76,22 @@ namespace SouthTray
         // CopyFixPaste's colours (success, on the clipboard only, error)
         public static void Palette(NoticeKind k, out Color back, out Color fore)
         {
-            back = k == NoticeKind.Done ? Color.FromArgb(0xEE, 0x2E, 0x6B, 0x3A) : k == NoticeKind.Wait ? Color.FromArgb(0xF2, 0xDD, 0xC2, 0x6E) : Color.FromArgb(0xEE, 0xB0, 0x4A, 0x45);
-            fore = k == NoticeKind.Wait ? Color.FromArgb(0x3D, 0x32, 0x12) : Color.White;
+            back = k == NoticeKind.Done ? Color.FromArgb(0xEE, 0x2E, 0x6B, 0x3A) : k == NoticeKind.Wait ? Color.FromArgb(0xF2, 0xDD, 0xC2, 0x6E) : k == NoticeKind.Warning ? Color.FromArgb(0xF4, 0xE8, 0x9A, 0x3C) : Color.FromArgb(0xEE, 0xB0, 0x4A, 0x45);
+            fore = k == NoticeKind.Wait ? Color.FromArgb(0x3D, 0x32, 0x12) : k == NoticeKind.Warning ? Color.FromArgb(0x33, 0x1D, 0x00) : Color.White;
         }
-        public static Bitmap Picture(string text, NoticeKind kind, float f)
+        public static Bitmap Picture(string text, NoticeKind kind, float f, string button = "") { RectangleF at; return Picture(text, kind, f, button, out at); }
+        static Bitmap Picture(string text, NoticeKind kind, float f, string button, out RectangleF at)
         {
+            at = RectangleF.Empty;
             Color back, fore; Palette(kind, out back, out fore);
             float cross = kind == NoticeKind.Problem ? CrossBox * f : 0;     // room for the "x" of the one that has to be closed
+            float sign = kind == NoticeKind.Warning ? SignBox * f : 0;       // and for the warning sign
             using (Font font = new Font("Segoe UI Semibold", TextPx * f, FontStyle.Regular, GraphicsUnit.Pixel))
             using (StringFormat sf = new StringFormat(StringFormat.GenericTypographic))
             {
                 SizeF t;
-                using (Bitmap one = new Bitmap(1, 1)) using (Graphics g = Graphics.FromImage(one)) { g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit; t = g.MeasureString(text, font, new SizeF((MaxW - 2 * PadX) * f - cross, 4000), sf); }
-                int w = (int)Math.Ceiling(Math.Max(MinW * f, t.Width + 2 * PadX * f + cross + 1)), h = (int)Math.Ceiling(t.Height + 2 * PadY * f);
+                using (Bitmap one = new Bitmap(1, 1)) using (Graphics g = Graphics.FromImage(one)) { g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit; t = g.MeasureString(text, font, new SizeF((MaxW - 2 * PadX) * f - cross - sign, 4000), sf); }
+                int w = (int)Math.Ceiling(Math.Max(MinW * f, t.Width + 2 * PadX * f + cross + sign + 1)), top = (int)Math.Ceiling(t.Height + 2 * PadY * f), h = top + (button.Length > 0 ? (int)Math.Ceiling((ButtonH + PadY) * f) : 0);
                 Bitmap b = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
                 using (Graphics g = Graphics.FromImage(b))
                 using (GraphicsPath p = new GraphicsPath())
@@ -91,7 +101,28 @@ namespace SouthTray
                     float d = 2 * Radius * f;
                     p.AddArc(0, 0, d, d, 180, 90); p.AddArc(w - d, 0, d, d, 270, 90); p.AddArc(w - d, h - d, d, d, 0, 90); p.AddArc(0, h - d, d, d, 90, 90); p.CloseFigure();
                     g.FillPath(bb, p);
-                    g.DrawString(text, font, fb, new RectangleF((float)Math.Floor((w - cross - t.Width) / 2), PadY * f, t.Width + 1, t.Height + 1), sf);
+                    g.DrawString(text, font, fb, new RectangleF((float)Math.Floor(sign + (w - cross - sign - t.Width) / 2), PadY * f, t.Width + 1, t.Height + 1), sf);
+                    if (sign > 0)
+                        using (Pen pen = new Pen(fore, 1.5f * f))
+                        {
+                            float x = PadX * f, y = (top - 14 * f) / 2, m = x + 8 * f;
+                            pen.LineJoin = LineJoin.Round;
+                            g.DrawPolygon(pen, new PointF[] { new PointF(m, y), new PointF(x + 16 * f, y + 14 * f), new PointF(x, y + 14 * f) });
+                            g.DrawLine(pen, m, y + 5 * f, m, y + 9 * f);
+                            g.FillEllipse(fb, m - f, y + 10.4f * f, 2 * f, 2 * f);
+                        }
+                    if (button.Length > 0)
+                        using (StringFormat middle = new StringFormat(StringFormat.GenericTypographic))
+                        using (Pen pen = new Pen(fore, 1.2f * f)) using (GraphicsPath r = new GraphicsPath())
+                        {
+                            float bw = g.MeasureString(button, font, 4000, sf).Width + 24 * f, bh = ButtonH * f, e = 8 * f;
+                            at = new RectangleF((w - bw) / 2, top - 2 * f, bw, bh);
+                            r.AddArc(at.X, at.Y, e, e, 180, 90); r.AddArc(at.Right - e, at.Y, e, e, 270, 90); r.AddArc(at.Right - e, at.Bottom - e, e, e, 0, 90); r.AddArc(at.X, at.Bottom - e, e, e, 90, 90); r.CloseFigure();
+                            using (SolidBrush inner = new SolidBrush(Color.FromArgb(50, 255, 255, 255))) g.FillPath(inner, r);
+                            g.DrawPath(pen, r);
+                            middle.Alignment = middle.LineAlignment = StringAlignment.Center;
+                            g.DrawString(button, font, fb, at, middle);
+                        }
                     if (cross > 0)
                         using (Pen pen = new Pen(fore, 1.5f * f))
                         {
@@ -112,7 +143,7 @@ namespace SouthTray
         [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
         void Draw(int above)
         {
-            using (Bitmap b = Picture(text, kind, Scale_))
+            using (Bitmap b = Picture(text, kind, Scale_, button, out buttonAt))
             {
                 Size = b.Size; Location = Where(above);
                 IntPtr dc = CreateCompatibleDC(IntPtr.Zero), bits = b.GetHbitmap(Color.FromArgb(0)), old = SelectObject(dc, bits);

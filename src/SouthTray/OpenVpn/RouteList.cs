@@ -51,7 +51,15 @@ namespace SouthTray
             "# Example:   on | Campus | 10.0.0.0/8 | campus.example.org" };
         public const int MaxName = 40;
         static readonly object gate = new object();
-        static DateTime stamp = DateTime.MinValue;             // the file's time when last read or written by this process
+        static string known = "";                              // the file's content (hash) when last read or written by this process
+        // "": there is no file. By content, not by time: an edit can keep the time, and a copy can change it
+        internal static string Fingerprint(string file)
+        {
+            if (!File.Exists(file)) return "";
+            using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+            using (FileStream s = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                return BitConverter.ToString(sha.ComputeHash(s)).Replace("-", "");
+        }
         static List<string> notUnderstood = new List<string>(); // kept when the file is written again
 
         // The entries a new list starts with: bypass-networks-default.txt next to SouthTray.exe, part of the release (in
@@ -66,10 +74,10 @@ namespace SouthTray
                 List<string> bad;
                 try
                 {
-                    DateTime before = File.GetLastWriteTimeUtc(FilePath);
+                    string before = Fingerprint(FilePath);
                     List<RouteEntry> r = Read(FilePath, out bad, out problem);
-                    if (problem.Length == 0 && before != File.GetLastWriteTimeUtc(FilePath)) problem = "changed during read, retrying";
-                    if (problem.Length == 0) { stamp = before; notUnderstood = bad; }
+                    if (problem.Length == 0 && before != Fingerprint(FilePath)) problem = "changed during read, retrying";
+                    if (problem.Length == 0) { known = before; notUnderstood = bad; }
                     return r;
                 }
                 catch (Exception ex) { problem = ex.Message; return new List<RouteEntry>(); }
@@ -170,13 +178,13 @@ namespace SouthTray
                     else File.Replace(tmp, FilePath, backup, true);
                 }
                 finally { if (File.Exists(tmp)) File.Delete(tmp); }
-                stamp = File.GetLastWriteTimeUtc(FilePath);
+                known = Fingerprint(FilePath);
             }
         }
         // the file was changed by someone else since this process last read or wrote it
         public static bool ChangedOutside
         {
-            get { lock (gate) { try { return (File.Exists(FilePath) ? File.GetLastWriteTimeUtc(FilePath) : DateTime.MinValue) != stamp; } catch { return true; } } }
+            get { lock (gate) { try { return Fingerprint(FilePath) != known; } catch { return true; } } }
         }
 
         // Versions up to 1.8 had fixed tick boxes and an "Others" field in settings.txt; their meaning moves into the file

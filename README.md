@@ -11,24 +11,37 @@ installed and signed in. For the reset task (see below) a Windows account with a
 
 **Tested** on Windows 11 x64 with NordVPN 8.16.1.0 and OpenVPN 2.7.9. The exes are built AnyCPU
 and run as 64-bit processes; Windows on ARM64 and Windows 10 have not been tested. Not tested with
-NordVPN's Kill Switch, its split tunnelling, or IPv6-only networks.
+NordVPN's own Kill Switch, its split tunnelling, or IPv6-only networks.
 
 **Get and check a release.** A release is three files: `SouthTray-<version>.zip`, `Install-SouthTray.ps1`
 (signed) and `SouthTray-<version>.sha256.txt` with the full SHA-256 of both and the source commit. The exes,
 the installer and `SouthTray.cat` (Windows' signed list of the hashes of every file in the zip) are signed
 with SouthTray's own self-signed certificate, thumbprint `1D8A831147458D1D44F0F8A7726526E79EDA1354`
-(`SouthTray-codesign.cer`). Check the zip's hash against the `.sha256.txt`, and after unpacking:
+(`SouthTray-codesign.cer`). Check both hashes against the `.sha256.txt` (`Get-FileHash <file>`), unpack the zip into
+a new folder next to the installer, and paste this into a PowerShell in that folder. It starts none of the files:
 
 ```powershell
-Get-AuthenticodeSignature .\SouthTray.exe, .\SouthTray-admin.exe, .\SouthTray.cat |
-    Format-Table Path, Status, @{n='Signer';e={$_.SignerCertificate.Thumbprint}}
+$pin = '1D8A831147458D1D44F0F8A7726526E79EDA1354'
+$untrusted = ([ComponentModel.Win32Exception]::new(-2146762487)).Message.TrimEnd('. ')
+foreach ($f in '.\SouthTray.exe', '.\SouthTray-admin.exe', '.\SouthTray.cat', '..\Install-SouthTray.ps1') {
+    $s = Get-AuthenticodeSignature $f; $c = $s.SignerCertificate
+    $chain = New-Object Security.Cryptography.X509Certificates.X509Chain
+    $chain.ChainPolicy.RevocationMode = 'NoCheck'
+    if ($c) { [void]$chain.Build($c) }
+    $rootOnly = $s.Status -in 'UnknownError', 'NotTrusted' -and "$($s.StatusMessage)".TrimEnd('. ') -eq $untrusted -and
+        $c.Subject -eq $c.Issuer -and $chain.ChainElements.Count -eq 1 -and "$($chain.ChainStatus.Status)" -eq 'UntrustedRoot'
+    $ok = $c -and $c.Thumbprint -eq $pin -and ($s.Status -eq 'Valid' -or $rootOnly)
+    [pscustomobject]@{ File = $f; Result = $(if ($ok) { 'ok' } else { 'STOP' }); Status = $s.Status; Message = $s.StatusMessage; Signer = $c.Thumbprint } | Format-List
+}
 Test-FileCatalog -Path . -CatalogFilePath .\SouthTray.cat -FilesToSkip SouthTray.cat
 ```
 
-Check the installer signature too before running it as administrator. Every signer must match the
-published thumbprint. The catalog and all signature statuses must be `Valid`. A self-signed certificate
-may be untrusted on a new PC. If verification fails, stop and check with the publisher or administrator.
-The installer does not add a certificate to a trust store.
+Go on only if every file says `ok` and the last line says `Valid`; at `STOP`, or in doubt, do not run anything and ask
+the publisher. (The installer's line matters only if you use it.) `ok` means the same as in the installer's own check:
+the signer is the certificate above, and Windows either trusts it on this PC (`Valid`), or finds nothing wrong except
+that this self-signed certificate is not a trusted root here (`UnknownError` with exactly that message). Any other
+answer is a `STOP`, also another `UnknownError`. There is no need to add the certificate to a trust store, and the
+installer does not do it.
 
 **Start - portable.** Unpack the zip into a folder of its own (not Program Files), keep `SouthTray-admin.exe`
 next to `SouthTray.exe`, and start `SouthTray.exe`. Click the shield once, press **Set up reset** and allow
@@ -37,7 +50,9 @@ the administrator prompt. Tick **Start with Windows** if wanted.
 **Start - into Program Files.** In a PowerShell started as administrator, in the folder with the zip and the
 installer: `powershell -ExecutionPolicy Bypass -File .\Install-SouthTray.ps1`. It checks the zip (catalog,
 both signatures by the pinned certificate, versions) in a new folder before it changes anything, installs
-into `C:\Program Files\SouthTray`, and sets up the tasks, autostart and a Start menu entry.
+into `C:\Program Files\SouthTray`, and sets up the tasks, autostart and a Start menu entry. It never interrupts a
+SouthTray that is working on the VPN: it waits, or stops without a change. Exit code 0: all done; 3: installed, but a
+later step is left (it names it; run the installer again); 1: nothing installed.
 The installer leaves Defender settings and existing exclusions alone.
 
 **When Windows asks for administrator rights.** Only `SouthTray-admin.exe` ever runs with them, and SouthTray
@@ -47,11 +62,12 @@ checks its signature (same certificate and version as SouthTray itself) before i
 | --- | --- |
 | **Set up reset** (once) | copies itself to `C:\Program Files\WindowsOptimization` and registers the task **Reset NordVPN connection** for your account |
 | The first time an extra is unticked, or a NordVPN protocol is chosen | registers the task **SouthTray extras** |
+| **Block traffic while the VPN is interrupted** is ticked for the first time | registers the task **SouthTray block** |
 | **Install OpenVPN** / **Repair OpenVPN** | installs OpenVPN through winget; an account without administrator rights goes into "OpenVPN Administrators" |
 | **Update NordVPN** (only while NordVPN's updater is unticked) | downloads, checks and installs NordVPN's update |
-| `SouthTray.exe --uninstall` | gives back what SouthTray changed in NordVPN, removes the tasks and lists files for manual cleanup after success |
+| `SouthTray.exe --uninstall` | gives back what SouthTray changed in NordVPN, removes the tasks (they stay while another copy may use them, see **Remove**) and lists files for manual cleanup after success |
 
-The two tasks have no trigger; SouthTray starts them, and they run without a prompt.
+The tasks have no trigger; SouthTray starts them, and they run without a prompt.
 
 **Where SouthTray keeps its data.**
 
@@ -61,7 +77,8 @@ The two tasks have no trigger; SouthTray starts them, and they run without a pro
 | Portable, in a folder it cannot write | `%LOCALAPPDATA%\SouthTray` |
 | Installed by `Install-SouthTray.ps1` (Program Files) | `%LOCALAPPDATA%\SouthTray` of each user |
 | Installed by `Install-SouthTrayDev.ps1` (for a build of your own) | `%LOCALAPPDATA%\WindowsOptimization\SouthTray` |
-| All copies: the tasks' helper, their logs (`reset-nordvpn.log`, `setup-southtray.log`), the record of what SouthTray changed in NordVPN (`southtray-extras.txt`, `southtray-profiles-v1.txt`), NordVPN's settings files before SouthTray's last change (`nordvpn-settings-before\`) | `C:\Program Files\WindowsOptimization` |
+| All copies: the tasks' helper, their logs (`reset-nordvpn.log`, `setup-southtray.log`, `block-southtray.log`), the record of what SouthTray changed in NordVPN (`southtray-extras.txt`, `southtray-profiles-v1.txt`), NordVPN's settings files before SouthTray's last change (`nordvpn-settings-before\`) | `C:\Program Files\WindowsOptimization` |
+| All copies of an account: how the NordVPN app started before SouthTray changed that (only while something is changed) | registry, `HKCU\Software\SouthTray` |
 
 **Remove.**
 
@@ -69,12 +86,24 @@ The two tasks have no trigger; SouthTray starts them, and they run without a pro
 | --- | --- | --- |
 | Portable | `SouthTray.exe --uninstall`, then delete the files it lists | OpenVPN, if SouthTray installed it |
 | Program Files | `Install-SouthTray.ps1 -Uninstall` (administrator) | settings and log in `%LOCALAPPDATA%\SouthTray`; files in its folder it did not put there |
-| `Install-SouthTrayDev.ps1` | `Install-SouthTrayDev.ps1 -Uninstall` (`-RemoveData`: settings, log and reports too) | the OpenVPN files while an OpenVPN connection of that copy runs |
+| `Install-SouthTrayDev.ps1` | `Install-SouthTrayDev.ps1 -Uninstall` (`-RemoveData`: settings, log, reports and OpenVPN files too) | files in its folder that are not SouthTray's |
 
 Each gives back what SouthTray changed in NordVPN - the services it disabled, the data consent, the switches it
 switched off and the protocol it set - and removes the tasks and the helper. NordVPN's settings change only while
 its VPN is off: if it is connected, the removal says so, keeps the helper and its record, and ends with an
-error; run it again after disconnecting. Removing again is always safe.
+error; run it again after disconnecting. Removing again is always safe. The two install scripts also stop while an
+OpenVPN connection of that copy runs (disconnect it first), and use only a helper of version 1.16 or newer: with an
+older one, install the current release once, then remove it.
+
+The tasks and the helper are shared by all copies on the PC. If the removal finds another copy (one that runs, one
+that starts with Windows, or one that an install script put in place), or if the tasks were set up for another Windows
+account, it removes only its own copy and names who may still use them: the tasks, the helper and what the helper
+keeps changed in NordVPN then stay, and go with the last copy. To remove them anyway: `SouthTray.exe --uninstall --all`,
+or `-Uninstall -All` with the two scripts. A portable copy that is not running and does not start with Windows cannot
+be found: it loses the tasks and offers **Set up reset** again.
+
+NordVPN's own start at sign-in and the app's option "start minimized" are given back too, for the account that runs
+the removal. If the NordVPN app runs at that moment, the removal may ask you to exit it and to try again.
 
 ## What SouthTray does in the background
 
@@ -82,28 +111,40 @@ All of this is visible in the window or its log, and each item says how to chang
 
 - **It closes the NordVPN app** (**Close the NordVPN app automatically**, on by default): whenever the app runs
   without an open window, SouthTray ends it - but only after the app has reported a settled state (connected or
-  disconnected, unchanged for some seconds) and traffic passes. Its window open, it is left alone. Untick the
-  option to keep the app running.
+  disconnected, unchanged for some seconds) and traffic passes. Its window open, it is left alone, and so it is when
+  its log cannot be read to the end. If traffic stops after the app was closed, SouthTray resets the connection once
+  and does not close the app again for an hour. Untick the option to keep the app running.
 - **It hides NordVPN's logo.** Every start of the NordVPN app puts its logo in the middle of the screen for about
   7.5 seconds; NordVPN has no switch against it. SouthTray watches for that window (every 5 ms, for at most 20
   seconds after it started the app) and asks it to hide, so a blink of about 0.1 s remains. Nothing else of the
   app is touched.
-- **It keeps the NordVPN app's start right.** Since NordVPN 8.18 the app's setting "start minimized" applies to
-  every start, also when you start it yourself: the app then only goes to the tray, and the option above would
-  end it. SouthTray switches that setting on only for its own starts in the background, and off again as soon
-  as the app is gone (also before **Open NordVPN**, and every 10 minutes). While SouthTray starts with Windows,
-  it also disables NordVPN's own start at sign-in (the task "NordVPN scheduled start", not deleted): SouthTray
-  brings back Meshnet and the VPN at sign-in itself. To let NordVPN start by itself again, untick **Start with
-  Windows** and switch NordVPN's own option on.
+- **It changes how the NordVPN app starts, and gives that back.** Since NordVPN 8.18 the app's option "start minimized"
+  applies to every start, also when you start it yourself. SouthTray switches it on only for its own starts in the
+  background, and back once that app is gone. If you switched the option on yourself, it stays on: the app then only
+  goes to the notification area when you start it from the Start menu, and the option above ends it there. **Open
+  NordVPN** in SouthTray opens the window all the same: the option is off for that start, and on again once the app
+  is gone.
+- **It starts Meshnet and the VPN at sign-in instead of NordVPN**, while SouthTray starts with Windows. For that it
+  disables NordVPN's own start at sign-in (the task "NordVPN scheduled start", not deleted). Untick **Start with
+  Windows**, switch SouthTray off in Task Manager or remove it, and the task is enabled again - if SouthTray disabled
+  it, and it is still the same task. If you enable the task yourself, SouthTray leaves it on, until you untick and
+  tick **Start with Windows** again.
 - **It watches the tunnel**, every 30 seconds while connected. If nothing gets through for about 40 seconds
   although the local network answers, it restarts NordVPN's service through the reset task (or reconnects
-  OpenVPN) and connects again once - at most every 10 minutes - and says so in a red notification.
+  OpenVPN) and connects again once - at most every 10 minutes - and says so in a red notification. If the state could
+  not be read for more than a minute, the window and the tray icon say since when, instead of showing the old one.
+- **It connects again when the tunnel is gone**, for example because NordVPN's service was restarted or crashed: with
+  OpenVPN at the next look, with the NordVPN app after 10 to 15 seconds, once the network is there. It does so
+  once, at most every 10 minutes, and not after **Disconnect** or **Reset connection**. While the NordVPN app runs, it
+  is left to the app; if the app last reported "Disconnected" (you disconnected there), SouthTray leaves it at that.
 - **It keeps unticked NordVPN extras off** - by default NordVPN's updater and its analytics (telemetry); Threat
   Protection and Dark Web Monitor are ticked and left alone. See [NordVPN's extras](#nordvpns-extras-each-one-left-alone-or-kept-off).
 - **It looks for NordVPN updates** only while NordVPN's own updater is unticked: once a day, sooner again after
   a failed check (30 minutes, 1 hour, 2 hours ... up to a day). Three failures in a row are shown in the window.
 - **It brings back the VPN after a restart** if it was connected by choice (`want_vpn=1` in `settings.txt`, set by
-  Connect, cleared by Disconnect), with the same client and location, and Meshnet as it was.
+  Connect, cleared by Disconnect), with the same client and location, and Meshnet as it was. When the NordVPN app is
+  started for Meshnet, it may resume a connection of its own that was lost before; with OpenVPN chosen, or after
+  Disconnect, SouthTray disconnects that again.
 
 **Network use.**
 
@@ -132,6 +173,7 @@ indicates Meshnet. A route sample cannot establish the path of every application
 | Action | Result |
 | --- | --- |
 | Double-click | Connects to the location used last, or disconnects. |
+| Mouse over it | Shows the version of SouthTray and the state of the connection. |
 | Click (left or right) | Opens the window: state, protocol, location, Meshnet with its devices, options. |
 | Starting it again (a shortcut) | Starts SouthTray, or opens the window if it is already running. |
 
@@ -145,12 +187,15 @@ are checked with NordVPN's DNS server inside the tunnel instead.
 amber when only you can do it - **Set up reset** (no reset task yet), a task of that name that SouthTray did not
 set up (**Details**: SouthTray leaves it alone), **Reset connection now** when nothing gets through, **End now**
 when openvpn processes of earlier attempts still run without SouthTray's control. In grey:
-**Renew tasks** when the tasks were set up by an older version (they work until then),
+**Renew tasks** when the tasks were set up by an older version. Tasks with a helper from before 1.16 are not started
+any more, because those helpers could end the NordVPN app while it connects: until they are renewed, the window asks
+for **Set up reset**. In grey also
 **Set up (administrator)** when unticked extras wait for SouthTray's extras task, **Apply now** for NordVPN
 settings that wait for the VPN to be off, **Update NordVPN**, and a reset to clear NordVPN's leftover
 connections. The **Reset connection** button at the bottom is for a VPN that is stuck: with the NordVPN app it
 restarts NordVPN's service and leaves the VPN disconnected; with the OpenVPN client it ends openvpn and connects
-it again, without touching NordVPN's service or Meshnet.
+it again, without touching NordVPN's service or Meshnet; the button is then called **Reconnect OpenVPN**. The reset
+counts as done only when the service was seen stopped and running again and traffic passes. It never ends the NordVPN app.
 
 When a switch fails after the VPN was disconnected for it (Meshnet, the protocol, "Apply now", another client),
 SouthTray connects the VPN again as it was before, and its message says whether that worked.
@@ -166,12 +211,14 @@ window and question go behind the other program, and a click on the shield bring
 
 | Colour | When | Closes |
 | --- | --- | --- |
-| Yellow | SouthTray is connecting, switching or connecting again. A click opens the window. | When that is done, or when the window opens. |
+| Yellow | SouthTray is connecting, and no VPN was wanted before. A click opens the window. | When that is done, or when the window opens. |
+| Orange, with a warning sign | You count on a VPN, but it is not there: it was connected by your choice and is not back yet after a start of the PC or of SouthTray, SouthTray sets it up again or switches it, or it stayed off, for example after a reset. Until it is connected, traffic may go out without the VPN, unless it is blocked (see [below](#blocking-traffic-while-the-vpn-is-interrupted)): then the notification says so and has the button **Allow traffic now**. A click elsewhere opens the window. | When the VPN is connected. Once you have seen that it stays off (a click, or the window open), it does not come back until the VPN was connected again. |
 | Green | Connected. A click opens the window. | After 2 seconds. |
 | Red | The connection broke or was interrupted, or could not be made. Not after a disconnect you asked for. | Only when you click it. |
 
 A red one stays when the connection comes back; it then gets a line with the time. While the window is open no
-notification is shown: a red one waits until the window closes.
+notification is shown: a red one waits until the window closes. After **Disconnect** nothing warns: then you do not
+expect a VPN (`want_vpn=0`).
 
 How it works, and what follows from that:
 
@@ -210,7 +257,41 @@ understood; it waits for an action of the tray to finish):
 
 Use `none` to clear all selections. A literal entry named `none` is written as `%6Eone`.
 Encode commas in names as `%2C` and percent signs as `%25`. A missing list, empty country or extra
-argument returns exit code 2. Stop the tray before changing a running OpenVPN session from the CLI.
+argument returns exit code 2. Exit the tray before changing a running OpenVPN session from the command line: while it
+runs, `connect`, `ovpn-connect` and `ovpn-disconnect` are refused then (exit code 1), and the two route commands always.
+
+## Blocking traffic while the VPN is interrupted
+
+**Block traffic while the VPN is interrupted** (off by default) holds back what belongs into the tunnel whenever the
+tunnel is not there: after a break, while SouthTray connects again or switches the server, and after a restart of the PC
+from the moment SouthTray runs. It works with the NordVPN app and with OpenVPN. The first time it asks for administrator
+rights once, for the task **SouthTray block**.
+
+It cannot really pause traffic. In a short gap most programs wait and try again; after a longer one they report an error,
+and connections that were open usually have to be made again.
+
+| | |
+| --- | --- |
+| When | From the moment you connect until you press **Disconnect**. The filters are also set while the VPN is connected - they let its traffic use the tunnel only - so nothing gets out in the moment the tunnel goes. |
+| What is blocked | Everything the tunnel would carry. With OpenVPN and "Everything, except", the ticked networks stay reachable; with "Only these", only the ticked networks are blocked. Public IPv6 is blocked too, except with "Only these", also while the VPN is connected: neither tunnel carries it. |
+| What always passes | This PC's own networks, private networks, Meshnet; NordVPN's and OpenVPN's programs and SouthTray; name lookups and DHCP of Windows; TCP and UDP of Windows' kernel; the programs of common security and management tools (CrowdStrike, Tenable, Microsoft Defender, Configuration Manager, ServiceNow and others), so that they are never cut off. |
+| How it ends | The VPN connects again; or you press **Allow traffic now** (in the notification or the window: until the VPN is connected again), **Disconnect** or **Reset connection** with the NordVPN app; or SouthTray exits. It is released within about a second; a helper that is busy then is ended, and the filters go with it. If SouthTray crashes or hangs, the block ends after two minutes. A restart of the PC always clears it. |
+
+SouthTray connects again by itself, at most once every 10 minutes (with the NordVPN app: unless that app runs or you
+disconnected in it). If the VPN cannot be set up again, the PC stays offline until you end the block: that is what it is for. A network
+that wants a sign-in on a web page first (hotels, trains) needs **Allow traffic now**, too.
+
+**WSL and virtual machines are not covered.** WSL 2 and Hyper-V machines behind Windows' address translation go out
+directly while the VPN is interrupted: their packets do not pass the filters of the host. Other VPN clients have the same
+gap. Stop WSL (`wsl --shutdown`) if that matters. Programs that answer connections from outside are not blocked either.
+
+What else it does not cover: the time after a restart until you have signed in to Windows and SouthTray runs; names that Windows
+looks up while the VPN is being set up again, which the DNS server of the network can see; and everything while SouthTray
+is not running.
+
+The filters are SouthTray's own in the Windows Filtering Platform, not rules of Windows Firewall. They are not stored:
+Windows removes them when the helper ends. `block-southtray.log` says when they were set and released. To end the block
+by hand, end the task **SouthTray block** in Task Scheduler. Security software may report that a program sets network filters.
 
 ## NordVPN's extras: each one left alone or kept off
 
@@ -251,7 +332,8 @@ it again.
   another NordVPN major version, or one that cannot be read: nothing is changed, and the window says "cannot be
   read". Every file is checked and its new text checked again before any is replaced; the files from before are
   saved to `nordvpn-settings-before\`; if one replacement fails, the others get their old bytes back; if the
-  service does not run with the new settings, the files from before are put back. Afterwards the values are read
+  service does not run with the new settings, the files from before are put back. If that fails for a file, the
+  result names it, and the files from before stay in `nordvpn-settings-before-<time>\`. Afterwards the values are read
   again: what NordVPN did not take is reported as "partly done".
 - **Only while NordVPN's VPN is off.** The change needs a restart of `nordvpn-service`, which disconnects the VPN
   and switches Meshnet off. While connected, the window offers **Apply now** (disconnect, change, connect
@@ -260,19 +342,22 @@ it again.
   that finds it taken waits up to 4 minutes, then reports that it did nothing.
 - **Each request has an id.** SouthTray starts the task with its wishes, e.g. `tp=0,dwm=1,upd=1,ana=1,id=0123abcd`
   (service-only maintenance adds `settings=0` before the id), and reads the result for that id. The outcomes are ok, deferred,
-  partly done, or failed. SouthTray acts at once after a change in the window, and otherwise checks a minute after
+  partly done, or failed. The result also lies in `logs\result-<id>.txt` for a while, so a trimmed log loses none.
+  SouthTray acts at once after a change in the window, and otherwise checks a minute after
   its start, every 10 minutes and after each action. It changes NordVPN's settings by itself at most once a day:
   if NordVPN keeps switching something back on, the window says so instead of restarting the service over and
   over. After it switched something off, SouthTray looks again while the NordVPN app runs (it starts the app to
-  bring Meshnet back): a switch the app set on again from the Nord account is left alone from then on
+  bring Meshnet back): a switch that was seen off in all profiles and that the app set on again within 3 days, probably
+  from the Nord account, is left alone from then on
   (`extras_from_account=` in `settings.txt`) and shown in the window, until it is off or its extra is ticked.
 - **The tasks are recognised by their definition**, not their name: SouthTray starts a task only if it runs
   exactly SouthTray's helper in `C:\Program Files\WindowsOptimization` with its switch. A task of that name that
   runs anything else is left alone and shown as a conflict; one that cannot be read counts as "not readable", not
   as missing.
-- **Helper level 5** supports profile recovery and service-only requests. Renew an older helper
-  through setup before changing extras or protocol. Tasks must also match the current user, interactive
-  logon and elevated run level.
+- **Helper level 6** (version 1.16) is the oldest that SouthTray starts. Renew an older one through setup before a
+  reset, or before changing extras or protocol. Tasks must also match the current user, interactive logon and elevated
+  run level, be enabled, start on demand and have no trigger. The helper sets nothing up in a folder that others than
+  administrators can change.
 
 **NordVPN updates** (only while the updater is unticked): SouthTray reads NordVPN's own update feed (named in
 `HKLM\SOFTWARE\NordSec\InstalledProducts\NordVPN`). A newer version is announced once and offered as **Update
@@ -281,7 +366,9 @@ NordVPN to x.y**. `SouthTray-admin.exe --update-nordvpn` downloads the installer
 at `*.nordcdn.com`, it is at most 600 MB, its SHA-256 is the one in the feed, Windows confirms a valid signature
 whose subject is NordVPN's (`CN` and `O` "nordvpn s.a.", `C` "PA", and the same subject as the signer of the
 installed NordVPN.exe - a renewed certificate keeps it; its thumbprint is not pinned), and the feed's arguments
-are exactly `/silent`. The installer is followed until it ends (at most 30 minutes); afterwards the installed
+are exactly `/silent`. The installer is followed until it ends (at most 30 minutes). If it still runs then, SouthTray
+says that the outcome is open and starts no other update or change of NordVPN's settings until it has ended; a reset by
+hand stays possible. Afterwards the installed
 version must be the new one. NordVPN's VPN is disconnected for the update and connected again; the unticked
 extras are switched off again. Log: `setup-southtray.log`.
 
@@ -342,7 +429,7 @@ Know before using **Only the networks ticked here**:
 - NordVPN cannot reach private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`): ticked
   here, they do not answer while connected. The window says so.
 - NordVPN's DNS servers (103.86.96.100, 103.86.99.100) always go through the tunnel: SouthTray checks the tunnel with
-  them. The current network's DNS servers and the VPN server itself never do, even inside a ticked network.
+  them. With "Everything, except", a ticked network that contains one of them is refused. The current network's DNS servers and the VPN server itself never do, even inside a ticked network.
 
 SouthTray has no networks built in: the list is the file `bypass-networks.txt` next to `settings.txt`, and the window
 makes one tick box of each entry.
@@ -394,7 +481,8 @@ How it works:
   start time (`openvpn\session.dat`), never by the process id alone; if it cannot be ended, the session record stays.
 - **OpenVPN ownership.** Each data folder has a unique `openvpn\owner.id`. The process uses a
   configuration with that identifier in its name. Cleanup checks the executable, sign-in, command
-  line, process start and owner. An ambiguous process or a second copy can block a new connection.
+  line, process start and owner. An ambiguous process or a second copy can block a new connection. `session.dat` also
+  names the folder and the sign-in it was made in: copied to another folder, it is not taken for that copy's session.
   Disconnect it from the copy that started it. Preserve the original folder for recovery.
 - **Exit** waits for the current action to finish. If OpenVPN is still running, you can disconnect
   or leave the session for this copy to pick up on its next start. A legacy session without recorded
@@ -408,13 +496,13 @@ How it works:
 - **Only the ticked networks:** the config refuses the default route and the DNS servers that NordVPN's server sends
   (`pull-filter ignore`) and sets a route into the tunnel for each ticked network.
 - **Changing the options while connected** applies them right away: SouthTray rewrites the bypass block of the
-  config, ends openvpn and starts it again on the same server. About 10 s; traffic goes out directly meanwhile.
+  config from the server, certificate and key it checked before, ends openvpn and starts it again on the same server. About 10 s; traffic goes out directly meanwhile, unless it is blocked.
   Not a restart in place (`signal SIGHUP`): with the address set through the service, openvpn 2.7.10 then skips
   deleting its routes into the tunnel, and the old ones stay; and 2.7.9 hung in about half of those restarts. When
   openvpn ends, the service removes its routes and DNS rules.
 - **Management commands go out one at a time**: openvpn 2.7.9 misread two commands arriving in one packet.
-  openvpn logs at `verb 2`; `verb 3` would put the username into `openvpn.log`.
-- **Safety:** OpenVPN blocks nothing, and the config has no `persist-tun`, so routes disappear while openvpn
+  openvpn logs at `verb 2`; `verb 3` would put the username into `openvpn.log`, so only a test build can log more.
+- **Safety:** OpenVPN itself blocks nothing (SouthTray does [if you want it](#blocking-traffic-while-the-vpn-is-interrupted)), and the config has no `persist-tun`, so routes disappear while openvpn
   reconnects: a dead server cannot leave the PC offline.
 - **Alongside the NordVPN app:** NordVPN's support article says its app keeps the TAP adapter from starting for
   other programs, so OpenVPN would be an alternative to the app, not an addition. On the
@@ -503,6 +591,7 @@ A build of your own needs your own certificate: run `New-SouthTraySigningCert.ps
 ```
 
 The developer scripts rebuild if the input or output hashes differ, including the routing defaults.
+`-Release` refuses sources with a block marked as private or with networks in `bypass-networks-default.txt`.
 A release goes into `dist\v<version>\`. Use a fresh version for each release. The release installer
 requires a signed catalog and rejects an unsigned developer archive.
 

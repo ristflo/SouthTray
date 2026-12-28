@@ -107,12 +107,18 @@ namespace SouthTray
 
         public static void StartApp()
         {
-            // without its window: "start minimized" on for this start (see WindowedStart); the start goes ahead without it
-            try { if (StartMinimized() == false) { SetStartMinimized(true); HiddenStartPending = true; } }
+            // without its window (AppStart); the start goes ahead without that
+            try { AppStart.Prepare(false); }
             catch (Exception ex) { Log.Write("NordVPN app: \"start minimized\" not switched on: " + ex.Message); }
             ProcessStartInfo si = new ProcessStartInfo(Paths.NordExe, "--auto-start");       // the way Windows starts it at sign-in: tray only
             si.UseShellExecute = false; si.WorkingDirectory = Path.GetDirectoryName(Paths.NordExe);
-            using (Process p = Process.Start(si)) { if (p != null) HideLogo(p.Id); }
+            try { using (Process p = Process.Start(si)) { if (p != null) HideLogo(p.Id); } }
+            catch { GiveBackMinimized(); throw; }              // it did not start: the option as it was
+        }
+        static void GiveBackMinimized()
+        {
+            try { AppStart.GiveBackMinimized(); }
+            catch (Exception ex) { Log.Write("NordVPN app: \"start minimized\" not given back: " + ex.Message); }
         }
 
         // ---- the logo the NordVPN app shows when it starts
@@ -167,40 +173,153 @@ namespace SouthTray
             t.IsBackground = true; t.Name = "hide NordVPN logo"; t.Start();
         }
 
-        // A probe may take seconds. Check process identity and the exact last event again.
-        public static bool TryCloseSettled(DateTime started, AppEvent expected)
+        // ---- ending the app: only on evidence that belongs to this very process
+        // The one NordVPN app of this sign-in, with why it is not certain which one it is ("" when it is): exactly one
+        // process, its program in NordVPN's folder, its start time readable.
+        public sealed class AppProcess { public int Id; public DateTime Started; public bool Window; }
+        public static AppProcess OnlyApp(out string why)
         {
-            bool window; DateTime current;
-            if (AnalysisForm.IsOpen || !AppRunning(out window, out current) || window || current != started) return false;
-            List<AppEvent> events = AppStates(started.AddSeconds(-2));
-            if (events.Count == 0 || expected == null || !IsSettled(expected.State)) return false;
-            AppEvent last = events[events.Count - 1];
-            if (last.When != expected.When || last.State != expected.State || (DateTime.Now - last.When).TotalSeconds < 4) return false;
-            return EndApp(started);
-        }
-
-        static bool EndApp(DateTime started)
-        {
-            int session = Process.GetCurrentProcess().SessionId;
-            bool closed = false;
+            why = "";
+            AppProcess found = null; int count = 0;
+            int session; using (Process me = Process.GetCurrentProcess()) session = me.SessionId;
             foreach (Process p in Process.GetProcessesByName("NordVPN"))
             {
                 try
                 {
-                    if (p.SessionId != session || p.StartTime != started) continue;
-                    p.Refresh();
-                    if (p.MainWindowHandle != IntPtr.Zero) { Log.Write("NordVPN app not ended: its window was opened"); continue; }     // the user opened it meanwhile
-                    p.Kill(); closed = p.WaitForExit(5000);
+                    if (p.SessionId != session) continue;
+                    count++;
+                    string folder = Path.GetDirectoryName(Paths.NordExe) + "\\", image = p.MainModule.FileName;
+                    if (!image.StartsWith(folder, StringComparison.OrdinalIgnoreCase)) { why = "a NordVPN.exe from another folder runs"; continue; }
+                    found = new AppProcess { Id = p.Id, Started = p.StartTime, Window = p.MainWindowHandle != IntPtr.Zero };
                 }
-                catch (Exception ex) { Log.Write("could not end the NordVPN app: " + ex.Message); }
+                catch (Exception ex) { why = "the app cannot be identified (" + ex.Message + ")"; }
                 finally { p.Dispose(); }
             }
-            // the app SouthTray started without its window is gone: the next start opens it again (also for a "--do"
-            // process, whose tray does not know of the start). The callers hold TakeAppControl.
-            if (closed)
-                try { WindowedStart(); }
-                catch (Exception ex) { Log.Write("NordVPN app: \"start minimized\" not switched off: " + ex.Message); }
+            if (count == 0) { why = "it does not run"; return null; }
+            if (count > 1) why = "more than one NordVPN app runs";
+            return why.Length == 0 ? found : null;
+        }
+
+        // An event that allows ending an app started at "born": reported by it, settled, and nothing new for 4 seconds
+        internal static bool Eligible(AppEvent e, DateTime born, DateTime now)
+        {
+            return e != null && e.When >= born && IsSettled(e.State) && now - e.When >= TimeSpan.FromSeconds(4);
+        }
+
+        // The last state in the app's log, read from the files anew (not from what the display remembers): the newest
+        // file, whole; only if that has no state at all, the one before it. null and why when that is not certain.
+        const long MaxStrict = 64L * 1024 * 1024;
+        internal static AppEvent LastEvent(string folder, out string why)
+        {
+            why = "";
+            try
+            {
+                FileInfo[] logs = AppLogs(folder);
+                for (int i = 0; i < logs.Length && i < 2; i++)
+                {
+                    AppEvent e;
+                    if (!ReadWhole(logs[i], out e, out why)) return null;
+                    if (e == null) continue;
+                    FileInfo[] again = AppLogs(folder);
+                    if (again.Length == 0 || again[0].Name != logs[0].Name) { why = "its log changed to a new file just now"; return null; }
+                    return e;
+                }
+                why = "it reported no state that can be read";
+            }
+            catch (Exception ex) { why = "its log is not readable (" + ex.Message + ")"; }
+            return null;
+        }
+        static bool ReadWhole(FileInfo f, out AppEvent last, out string why)
+        {
+            last = null; why = "";
+            byte[] b;
+            using (FileStream fs = new FileStream(f.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                long len = fs.Length;
+                if (len > MaxStrict) { why = "its log is too large to be read whole"; return false; }
+                b = new byte[len];
+                int got = 0, n;
+                while (got < b.Length && (n = fs.Read(b, got, b.Length - got)) > 0) got += n;
+                if (got < b.Length) { why = "its log could not be read whole"; return false; }
+            }
+            if (b.Length > 0 && b[b.Length - 1] != (byte)'\n') { why = "it is writing to its log right now"; return false; }
+            DateTime day = FileDay(f); TimeSpan before = TimeSpan.MinValue;
+            using (StreamReader r = new StreamReader(new MemoryStream(b), Encoding.UTF8))
+                for (string line = r.ReadLine(); line != null; line = r.ReadLine())
+                {
+                    TimeSpan tod;
+                    if (!TimeOfDay(line, out tod)) continue;
+                    if (before != TimeSpan.MinValue && tod < before - TimeSpan.FromHours(1)) day = day.AddDays(1);
+                    before = tod;
+                    Match m = stateLine.Match(line);
+                    if (m.Success) last = new AppEvent { When = Dated(day, tod), State = m.Groups[1].Value };
+                }
+            return true;
+        }
+
+        // Why the app may not be ended now ("" when it may), as far as the app itself shows it: one app, the same as before,
+        // no window, a settled state of its own. Traffic is checked by the caller (ConnectionCoordinator.CloseSettled).
+        public static string NotSettled(AppProcess app, out AppEvent last)
+        {
+            string why; last = null;
+            AppProcess now = OnlyApp(out why);
+            if (now == null) return why;
+            if (now.Id != app.Id || now.Started != app.Started) return "the app was started anew";
+            if (now.Window) return "its window is open";
+            for (int i = 0; ; i++)
+            {
+                last = LastEvent(Paths.NordLogs, out why);
+                if (last != null || i >= 3) break;
+                Thread.Sleep(400);                                     // a line that is being written, a new file
+            }
+            if (last == null) return why;
+            if (last.When < app.Started) return "it reported no state since it was started";
+            if (!IsSettled(last.State)) return "it reports " + last.State;
+            return Eligible(last, app.Started, DateTime.Now) ? "" : "its state changed a moment ago";
+        }
+
+        // Ends the app if nothing has changed since NotSettled allowed it ("last": what it reported then). A traffic check
+        // lies in between and may take seconds, so everything is looked at again, with the process held.
+        public static bool TryCloseSettled(AppProcess app, AppEvent last)
+        {
+            if (AnalysisForm.IsOpen || last == null) return false;
+            bool closed = false;
+            try
+            {
+                using (Process p = Process.GetProcessById(app.Id))
+                {
+                    IntPtr hold = p.Handle;                             // from here on the id cannot go to another process
+                    if (hold == IntPtr.Zero || p.StartTime != app.Started) return false;
+                    AppEvent now;
+                    string why = NotSettled(app, out now);
+                    if (why.Length == 0 && (now.When != last.When || now.State != last.State)) why = "its state changed during the check";
+                    p.Refresh();
+                    if (why.Length == 0 && p.MainWindowHandle != IntPtr.Zero) why = "its window was opened";
+                    if (why.Length > 0) { Log.Write("NordVPN app not ended: " + why); return false; }
+                    p.Kill(); closed = p.WaitForExit(5000);
+                }
+            }
+            catch (Exception ex) { Log.Write("could not end the NordVPN app: " + ex.Message); }
+            // the app is gone: its option "start minimized" as it was. The callers hold TakeAppControl.
+            if (closed) GiveBackMinimized();
             return closed;
+        }
+
+        // The user opens the app: with its window. Under app control until it is started, so that no action or check comes
+        // in between. If the user has the app's option "start minimized" on, it is off for this start (AppStart).
+        // false: an action works on the app right now, nothing was started.
+        public static bool OpenForUser()
+        {
+            if (!TakeAppControl(0)) return false;
+            try
+            {
+                try { if (AppStart.Prepare(true)) Log.Write("NordVPN app: its option \"start minimized\" is on; off for this start, so that the window opens, and on again once the app is gone"); }
+                catch (Exception ex) { Log.Write("NordVPN app: \"start minimized\" not switched off: " + ex.Message); }
+                try { using (Process p = Process.Start(new ProcessStartInfo(Paths.NordExe) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(Paths.NordExe) })) { } }
+                catch { GiveBackMinimized(); throw; }
+                return true;
+            }
+            finally { ReleaseAppControl(); }
         }
 
         public static void Send(string arguments)
@@ -230,9 +349,10 @@ namespace SouthTray
         public static void ReleaseAppControl() { try { appControl.ReleaseMutex(); } catch { } }
 
         // ---- the app's log
-        static FileInfo[] AppLogs()
+        static FileInfo[] AppLogs() { return AppLogs(Paths.NordLogs); }
+        static FileInfo[] AppLogs(string folder)
         {
-            DirectoryInfo d = new DirectoryInfo(Paths.NordLogs);
+            DirectoryInfo d = new DirectoryInfo(folder);
             if (!d.Exists) return new FileInfo[0];
             FileInfo[] f = d.GetFiles("app-2*.log");
             // Newest first, by name (app-<date>.log, app-<date>_001.log ...). Not by time: Windows updates the time of a
@@ -341,6 +461,8 @@ namespace SouthTray
             List<LogScan> r = new List<LogScan>();
             FileInfo[] logs = AppLogs();
             if (logs.Length == 0) return r;
+            // files that are gone are forgotten
+            foreach (string known in new List<string>(scans.Keys)) if (!Array.Exists(logs, delegate(FileInfo f) { return string.Equals(f.Name, known, StringComparison.OrdinalIgnoreCase); })) scans.Remove(known);
             LogScan newest = Scan(logs[0]);
             if (newest.Pos < 200000 && logs.Length > 1) r.Add(Scan(logs[1]));
             r.Add(newest);
@@ -357,6 +479,14 @@ namespace SouthTray
             }
             catch (Exception ex) { Log.Write("NordVPN app log not readable: " + ex.Message); }
             return r;
+        }
+        // the running app's last word is that it is working on a connection (for display; two minutes at most)
+        public static bool Working()
+        {
+            bool win; DateTime started;
+            if (!AppRunning(out win, out started)) return false;
+            List<AppEvent> ev = AppStates(started);
+            return ev.Count > 0 && !IsSettled(ev[ev.Count - 1].State) && (DateTime.Now - ev[ev.Count - 1].When).TotalMinutes < 2;
         }
         // when the app last said that it accepts commands (DateTime.MinValue: not in the recent log)
         static DateTime AppReady()
@@ -415,19 +545,18 @@ namespace SouthTray
         }
 
         // ---- the way back that needs no network: restart the NordVPN service through the scheduled task (see ResetSetup)
-        // the reset (SouthTray-admin.exe, or Reset-NordVpnService.ps1 of older set-ups) ends its log with "<date> <time>  finished ...";
-        // with an id (a task of 1.8): "finished (id <id>, ok|failed): ..." - then only the line of that request counts
+        // the reset ends with "finished (id <id>, ok|failed): ...", in the request's own file (RequestResult) and in its log
         public static bool ResetFinished(DateTime asked, string id, out string line)
         {
-            return LogLineSince(ResetPaths.ResetLog, id == null ? "  finished" : "  finished (id " + id + ",", asked, out line);
+            return RequestResult.Read(id, out line) || LogLineSince(ResetPaths.ResetLog, "  finished (id " + id + ",", asked, out line);
         }
         internal static bool ResetSucceeded(string line, string id)
         {
             return RequestId.Valid(id) && line != null &&
                    line.StartsWith("finished (id " + id + ", ok): ", StringComparison.Ordinal);
         }
-        // the extras task ends setup-southtray.log with "<date> <time>  extras finished (id <id>, <outcome>): ..."
-        public static bool ExtrasFinished(DateTime asked, string id, out string line) { return LogLineSince(ExtrasTask.Log, id == null ? "  extras finished" : "  extras finished (id " + id + ",", asked, out line); }
+        // the extras task: "extras finished (id <id>, <outcome>): ...", in the same two places
+        public static bool ExtrasFinished(DateTime asked, string id, out string line) { return RequestResult.Read(id, out line) || LogLineSince(ExtrasTask.Log, "  extras finished (id " + id + ",", asked, out line); }
         // the last line with the marker, if it was written at "asked" or later
         static bool LogLineSince(string file, string marker, DateTime asked, out string line)
         {
@@ -493,6 +622,8 @@ namespace SouthTray
         [DllImport("winsqlite3.dll")] static extern int sqlite3_finalize(IntPtr stmt);
         static byte[] Z(string s) { return Encoding.UTF8.GetBytes(s + "\0"); }
 
+        [DllImport("winsqlite3.dll")] static extern int sqlite3_changes(IntPtr db);
+
         static string Sql(bool write, string sql, string arg) { return Sql(Paths.MeshDb, "the Meshnet settings", write, sql, arg); }
         // file: one of the app's SQLite files; what: its name in messages
         static string Sql(string file, string what, bool write, string sql, string arg)
@@ -508,7 +639,12 @@ namespace SouthTray
                 if (rc != 0) throw new Exception(what + " of the NordVPN app have an unexpected layout (code " + rc + ")");
                 try
                 {
-                    if (arg != null) { byte[] v = Encoding.UTF8.GetBytes(arg); sqlite3_bind_text(st, 1, v, v.Length, new IntPtr(-1)); }
+                    if (arg != null)
+                    {
+                        byte[] v = Encoding.UTF8.GetBytes(arg);
+                        rc = sqlite3_bind_text(st, 1, v, v.Length, new IntPtr(-1));
+                        if (rc != 0) throw new Exception(what + " of the NordVPN app could not be changed (code " + rc + ")");
+                    }
                     rc = sqlite3_step(st);
                     if (rc == 100)
                     {
@@ -516,6 +652,7 @@ namespace SouthTray
                         if (p != IntPtr.Zero) { byte[] b = new byte[n]; Marshal.Copy(p, b, 0, n); result = Encoding.UTF8.GetString(b); }
                     }
                     else if (rc != 101) throw new Exception(what + " of the NordVPN app could not be " + (write ? "changed" : "read") + " (code " + rc + ")");
+                    if (write && sqlite3_changes(db) != 1) throw new Exception(what + " of the NordVPN app were not changed: another program changed them first");
                 }
                 finally { sqlite3_finalize(st); }
             }
@@ -541,51 +678,22 @@ namespace SouthTray
             if (MeshSetting() != on) throw new Exception("the Meshnet setting of the NordVPN app could not be changed");
         }
 
-        // ---- how the app starts: with or without its window, and by itself at sign-in
-        // Since NordVPN 8.18 the app's setting "start minimized" (App:StartMinimized in settings.db) decides at every start
-        // whether the window opens: also for "--auto-start", and also when the user starts it. SouthTray needs both kinds:
-        // its own starts without the window, the user's starts with it (else the app only sits in the tray, and the closing
-        // check ends it after 45 s). So the setting is on only while an app that SouthTray started in the background runs:
-        // StartApp switches it on just before, and WindowedStart switches it off again once no app runs. An app that
-        // already runs and is started again (Open NordVPN, the Start menu) shows its window either way.
+        // ---- the app's option "start minimized" (settings.db): see AppStart, which decides when it is changed
         static readonly string AppSettingsDb = Path.Combine(Paths.NordData, "settings.db");
         const string AppSettings = "the settings";
-        // StartApp switched "start minimized" on: switch it off as soon as the app is gone
-        public static volatile bool HiddenStartPending;
-
-        // null: no such setting (no settings yet, or a version of the app without it)
-        static bool? StartMinimized()
+        // null: no such option (no settings yet, or a version of the app without it)
+        public static string StartMinimizedValue()
         {
             if (!File.Exists(AppSettingsDb)) return null;
-            string v = Sql(AppSettingsDb, AppSettings, false, "SELECT Value FROM Settings WHERE Key='App:StartMinimized'", null);
-            if (v == null) return null;
-            return string.Equals(v, "True", StringComparison.OrdinalIgnoreCase);
+            return Sql(AppSettingsDb, AppSettings, false, "SELECT Value FROM Settings WHERE Key='App:StartMinimized'", null);
         }
-        static void SetStartMinimized(bool on)
+        // only from the value that was read: a change by the app itself in between is not overwritten
+        public static void SetStartMinimized(string from, string to)
         {
-            Sql(AppSettingsDb, AppSettings, true, "UPDATE Settings SET Value=? WHERE Key='App:StartMinimized'", on ? "True" : "False");
-            if (StartMinimized() != on) throw new Exception("the setting \"start minimized\" of the NordVPN app could not be changed");
-        }
-        // "start minimized" off, while no app runs. Hold TakeAppControl, so that no start comes in between.
-        // true: it was on and is off now
-        public static bool WindowedStart()
-        {
-            if (AppRunning()) return false;
-            bool changed = false;
-            if (StartMinimized() == true) { SetStartMinimized(false); changed = true; }
-            HiddenStartPending = false;
-            return changed;
-        }
-
-        // NordVPN's own start at sign-in: since 8.18 the task "\NordVPN scheduled start" ("--scheduled-start --auto-start"),
-        // before an entry under Run (which the installers switch off). SouthTray does at sign-in what that start is for
-        // (Meshnet, and the VPN as it was), and with "start minimized" off the app would open its window there. So the task
-        // is disabled - not deleted: NordVPN's own option or Task Scheduler switch it on again. Only a task that starts
-        // NordVPN.exe. true: it was on and is off now
-        public const string AutostartTask = "NordVPN scheduled start";
-        public static bool AutostartOff()
-        {
-            return Tasks.DisableOther("\\", AutostartTask, Path.GetFileName(Paths.NordExe));
+            bool known;
+            if (!bool.TryParse(from, out known)) throw new ArgumentException("not a value of \"start minimized\"");
+            Sql(AppSettingsDb, AppSettings, true, "UPDATE Settings SET Value=? WHERE Key='App:StartMinimized' AND Value='" + from + "'", to);
+            if (StartMinimizedValue() != to) throw new Exception("the setting \"start minimized\" of the NordVPN app could not be changed");
         }
 
         // ---- Meshnet devices: the last "Meshnet map" the app wrote to its log
@@ -639,6 +747,7 @@ namespace SouthTray
                         Dictionary<string, object> d = Json.Obj(o);
                         if (d == null) continue;
                         Peer p = new Peer(); p.Ip = FirstIp(d); p.Os = Json.Str(d, "os");      // the name in the log is shortened: see DeviceName
+                        if (!Settings.SafePart(p.Ip) || !Settings.SafePart(p.Os)) { Log.Write("a Meshnet device with an unusable entry in NordVPN's log was left out"); continue; }
                         peers.Add(p);
                     }
                 // the log only has the time of day: the day comes from the file's name
@@ -678,7 +787,8 @@ namespace SouthTray
                 }
             }
             finally { DnsRecordListFree(list, 1); }
-            return other.Length > 0 ? other : nord;
+            string best = other.Length > 0 ? other : nord;
+            return Settings.SafePart(best) ? best : "";
         }
 
         // ---- where the connection ends, as NordVPN sees it

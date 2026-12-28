@@ -16,14 +16,16 @@ namespace SouthTray
         public string MeshIp = "";
         public bool SelectiveRouting;                      // ... and only the listed networks go into it (OpenVPN, Settings.OnlyListed)
         public RouteStatus Route;
+        public bool Changing;                  // the NordVPN app is working on the connection: its routes are there before it is connected
         public bool HasTunnel { get { return NordTunnelUp || OpenVpnTunnelUp; } }
-        public bool Verified { get { return HasTunnel && Route == RouteStatus.Tunnel; } }
+        public bool Verified { get { return HasTunnel && !Changing && Route == RouteStatus.Tunnel; } }
         public bool RouteWarning { get { return HasTunnel && !Verified; } }
         public string RouteMessage
         {
-            get { return Route == RouteStatus.Unknown ? "Tunnel up, IPv4 route not verified" : "Tunnel up, traffic routed past it"; }
+            get { return Changing ? "NordVPN is still working on the connection" : Route == RouteStatus.Unknown ? "Tunnel up, IPv4 route not verified" : "Tunnel up, traffic routed past it"; }
         }
-        public bool Same(NetState o) { return o != null && o.Adapter == Adapter && o.NordTunnelUp == NordTunnelUp && o.Tap == Tap && o.OpenVpnTunnelUp == OpenVpnTunnelUp && o.OpenVpnState == OpenVpnState && o.Mesh == Mesh && o.MeshIp == MeshIp && o.SelectiveRouting == SelectiveRouting && o.Route == Route; }
+        public bool SameTunnel(NetState o) { return o != null && o.NordTunnelUp == NordTunnelUp && o.Tap == Tap && o.OpenVpnTunnelUp == OpenVpnTunnelUp && o.SelectiveRouting == SelectiveRouting; }
+        public bool Same(NetState o) { return SameTunnel(o) && o.Adapter == Adapter && o.OpenVpnState == OpenVpnState && o.Mesh == Mesh && o.MeshIp == MeshIp && o.Route == Route && o.Changing == Changing; }
     }
 
     sealed class Insights { public string Ip = "", Country = "", City = ""; public bool Protected; }

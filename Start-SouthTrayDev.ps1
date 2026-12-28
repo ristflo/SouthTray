@@ -8,7 +8,8 @@
 
     1. builds first (a developer build) when -Build is given, or when the build of the current version is missing
        or its fingerprint differs from the current inputs or outputs
-    2. ends the SouthTray of run\ - only that one, in this sign-in; another copy (an installed one) keeps running
+    2. waits until no SouthTray of this sign-in is working on the VPN (stops if that takes longer than 20 seconds), then
+       ends the SouthTray of run\ - only that one, in this sign-in; another copy (an installed one) keeps running
        and has to be ended by hand, because only one SouthTray runs at a time
     3. the first time: takes over the settings and the log of the installed copy
        (%LOCALAPPDATA%\WindowsOptimization\SouthTray), if there is one - not its OpenVPN session: a connection of
@@ -26,9 +27,10 @@
 param([switch]$Build, [switch]$NoStart)
 $ErrorActionPreference = 'Stop'
 $run     = Join-Path $PSScriptRoot 'run'
-$version = [regex]::Match((Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Shared.cs') -Raw), 'const string Version = "(\d+\.\d+)"').Groups[1].Value
+$version = [regex]::Match((Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Shared.cs') -Raw), 'const string Version = "(\d+\.\d+\.\d+)"').Groups[1].Value
 $dist    = Join-Path $PSScriptRoot ('dist\SouthTray-' + $version)
 . (Join-Path $PSScriptRoot 'tools\BuildInputs.ps1')
+. (Get-SouthTrayInstallerPart $PSScriptRoot 'Enter-AppControl', 'Exit-AppControl', 'Get-LiveSession', 'Stop-Verified', 'Copy-Preferences')
 
 # 1. the build
 if ($Build -or -not (Test-SouthTrayBuild $PSScriptRoot $dist)) {
@@ -41,24 +43,29 @@ if (-not (Test-SouthTrayBuild $PSScriptRoot $dist)) { throw 'Incomplete develope
 $session = (Get-Process -Id $PID).SessionId
 $runExe = Join-Path $run 'SouthTray.exe'
 $oldRunExe = Join-Path $run 'NordTray.exe'      # from before the new name
-$all = @(Get-Process -Name 'SouthTray', 'NordTray' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session })
-$p = @($all | Where-Object { $(try { $_.Path -in $runExe, $oldRunExe } catch { $false }) })
-if ($p.Count) { $p | Stop-Process -Force; Start-Sleep -Milliseconds 800; Write-Host ('ended SouthTray of run\ (' + (($p | ForEach-Object { $_.Id }) -join ', ') + ')') }
-$other = @($all | Where-Object { $p -notcontains $_ })
-if ($other.Count) { Write-Host ('another SouthTray runs (' + (($other | ForEach-Object { try { $_.Path } catch { $_.Id } }) -join ', ') + '): end it first - only one runs at a time') -ForegroundColor Yellow }
+$lock = Enter-AppControl
+try {
+    $all = @(Get-Process -Name 'SouthTray', 'NordTray' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session })
+    $p = @($all | Where-Object { $(try { $_.Path -in $runExe, $oldRunExe } catch { $false }) })
+    if ($p.Count) { Stop-Verified $p; Write-Host ('ended SouthTray of run\ (' + (($p | ForEach-Object { $_.Id }) -join ', ') + ')') }
+    $other = @($all | Where-Object { $p -notcontains $_ })
+    if ($other.Count) { Write-Host ('another SouthTray runs (' + (($other | ForEach-Object { try { $_.Path } catch { $_.Id } }) -join ', ') + '): end it first - only one runs at a time') -ForegroundColor Yellow }
 
-# 3. the first time: what the installed copy knew
-[void][IO.Directory]::CreateDirectory($run)
-$installed = Join-Path $env:LOCALAPPDATA 'WindowsOptimization\SouthTray'
-if (-not (Test-Path -LiteralPath (Join-Path $run 'settings.txt')) -and (Test-Path -LiteralPath (Join-Path $installed 'settings.txt'))) {
-    foreach ($f in 'settings.txt', 'bypass-networks.txt', 'SouthTray.log') { if (Test-Path -LiteralPath (Join-Path $installed $f)) { Copy-Item -LiteralPath (Join-Path $installed $f) -Destination $run } }
-    Write-Host ('took over settings and log from ' + $installed)
-}
+    # 3. the first time: what the installed copy knew (settings and route list, or neither)
+    [void][IO.Directory]::CreateDirectory($run)
+    $installed = Join-Path $env:LOCALAPPDATA 'WindowsOptimization\SouthTray'
+    if (-not (Test-Path -LiteralPath (Join-Path $run 'settings.txt')) -and (Test-Path -LiteralPath (Join-Path $installed 'settings.txt'))) {
+        Copy-Preferences $installed $run
+        $log = Join-Path $installed 'SouthTray.log'
+        if ((Test-Path -LiteralPath $log) -and -not (Test-Path -LiteralPath (Join-Path $run 'SouthTray.log'))) { Copy-Item -LiteralPath $log -Destination $run }
+        Write-Host ('took over settings and log from ' + $installed)
+        if (Get-LiveSession $installed) { Write-Host 'an OpenVPN connection of that copy still runs: it stays with it, disconnect it there' -ForegroundColor Yellow }
+    }
 
-foreach ($f in 'NordTray.exe', 'NordTray-admin.exe') { $o = Join-Path $run $f; if (Test-Path -LiteralPath $o) { Remove-Item -LiteralPath $o -Force } }
-
-# 4. copy and start
-Copy-SouthTrayBuild $dist $run
+    # 4. copy and start
+    Copy-SouthTrayBuild $dist $run
+    foreach ($f in 'NordTray.exe', 'NordTray-admin.exe') { $o = Join-Path $run $f; if (Test-Path -LiteralPath $o) { Remove-Item -LiteralPath $o -Force } }
+} finally { Exit-AppControl $lock }
 $exe = Join-Path $run 'SouthTray.exe'
 Write-Host ('SouthTray ' + (Get-Item -LiteralPath $exe).VersionInfo.FileVersion + ' in ' + $run)
 if (-not $NoStart) { Start-Process -FilePath $exe; Write-Host 'started: look for the shield in the notification area' }

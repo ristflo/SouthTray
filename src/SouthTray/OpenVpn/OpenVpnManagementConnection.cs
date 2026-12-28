@@ -20,7 +20,9 @@ namespace SouthTray
         public volatile bool AuthFailed;
         public DateTime StateTime = DateTime.MinValue;
         public DateTime ConnectedAt = DateTime.MinValue;       // last time the state became CONNECTED
-        readonly int port, owner; readonly string password, user, pass;
+        readonly int port, owner; readonly string password; string user, pass;
+        // changed or forgotten in the window: openvpn's next question gets the new ones (none: no answer)
+        public void SetCredentials(string user, string pass) { lock (queue) { this.user = user; this.pass = pass; } }
         TcpClient tcp; NetworkStream ns; volatile bool open, closing, ready;
         readonly object wlock = new object();
         readonly Queue<string> queue = new Queue<string>();
@@ -83,7 +85,9 @@ namespace SouthTray
                         StartWorker(Read, "OpenVPN management");
                         StartWorker(Write, "OpenVPN management commands");
                         int left = (int)Math.Max(0, timeoutMs - elapsed.ElapsedMilliseconds);
-                        return authenticated.WaitOne(left) && IsOpen;
+                        if (authenticated.WaitOne(left) && IsOpen) return true;
+                        Close();                       // a late answer must not bring this connection to life again
+                        return false;
                     }
                 }
                 catch (Exception ex) { if (tcp != null) { Debug(ex.Message); Close(); return false; } }
@@ -104,7 +108,7 @@ namespace SouthTray
             }
         }
         // the dialogue with openvpn, while the file openvpn\debug exists (usernames and passwords are not written)
-        static readonly bool debug = File.Exists(Path.Combine(OpenVpn.Dir, "debug"));
+        static readonly bool debug = OpenVpn.Debugging;
         static void Debug(string what)
         {
             if (!debug) return;
@@ -133,8 +137,11 @@ namespace SouthTray
                     lock (queue) if (queue.Count > 0) next = queue.Dequeue();
                     if (next == null) { queued.WaitOne(1000); continue; }
                     answered.Reset();
+                    if (closing) return;
                     Raw(next);
-                    answered.WaitOne(3000);                         // no answer within 3 s (openvpn ending, for example): go on
+                    // no answer within 3 s (openvpn ending, for example): a late one would count for the next command. The
+                    // connection is given up, not openvpn; the tray opens a new one (OpenVpn.Attach)
+                    if (!answered.WaitOne(3000)) { Log.Write("OpenVPN management: no answer within 3 s - the connection is opened anew"); Close(); return; }
                 }
             }
             catch (Exception ex) { Debug("writer ended: " + ex.Message); Close(); }
@@ -177,13 +184,18 @@ namespace SouthTray
         void Handle(string line)
         {
             if (!line.StartsWith(">BYTECOUNT") && !line.StartsWith(">LOG")) Debug("< " + line);
-            if (line.StartsWith("SUCCESS: password is correct")) { ready = true; Send("state on"); Send("state"); Send("hold release"); authenticated.Set(); return; }
+            if (line.StartsWith("SUCCESS: password is correct")) { if (closing) return; ready = true; Send("state on"); Send("state"); Send("hold release"); authenticated.Set(); return; }
             if (line.StartsWith("ERROR: bad password")) { Log.Write("OpenVPN management: password not accepted"); Close(); return; }
             // the end of an answer: the next command may go out
             if (line.StartsWith("SUCCESS:") || line.StartsWith("ERROR:") || line == "END") answered.Set();
             if (line.StartsWith(">STATE:")) { SetState(line.Substring(7)); return; }
             if (line.StartsWith(">HOLD:")) { Send("hold release"); return; }
-            if (line.StartsWith(">PASSWORD:Need 'Auth'")) { Send("username \"Auth\" " + Q(user)); Send("password \"Auth\" " + Q(pass)); return; }
+            if (line.StartsWith(">PASSWORD:Need 'Auth'"))
+            {
+                string u, p; lock (queue) { u = user; p = pass; }
+                if (string.IsNullOrEmpty(u) || string.IsNullOrEmpty(p)) { Log.Write("OpenVPN asks for the service credentials, but none are saved"); return; }
+                Send("username \"Auth\" " + Q(u)); Send("password \"Auth\" " + Q(p)); return;
+            }
             if (line.StartsWith(">PASSWORD:Verification Failed")) { AuthFailed = true; return; }
             if (line.StartsWith(">FATAL:")) { Fatal = line.Substring(7); return; }
             // the answer to "state": "<time>,<STATE>,..." without a prefix

@@ -10,11 +10,13 @@ namespace SouthTray
     //   1. every address, the feed's and the installer's and every redirect, is https at ...nordcdn.com; at most 600 MB
     //   2. its SHA-256 is the one in the feed
     //   3. Windows confirms a valid signature (trusted root, not changed), and the signer is NordVPN: CN and O
-    //      "nordvpn s.a.", C "PA" - and, when the installed NordVPN.exe is signed, the same subject as its signer.
+    //      "nordvpn s.a.", C "PA" - and the same subject as the signer of the installed NordVPN.exe, whose signature must
+    //      be valid, too: without it there is nothing to compare with, and nothing is installed.
     //      Publisher rollover: a renewed certificate keeps that subject; its thumbprint is not pinned.
     //   4. the arguments are exactly "/silent" (what the feed has always given)
     // It is downloaded to a new file in a new folder (only administrators can write in Program Files), run, and followed
-    // until it ends (at most 30 minutes); then the installed version must be the one downloaded.
+    // until it ends (at most 30 minutes); then the installed version must be the one downloaded. An installer that still
+    // runs after that is left alone; its record (PendingUpdate) keeps SouthTray away from NordVPN's services meanwhile.
     static class AdminUpdate
     {
         static void Note(string text) { AdminSetup.Note("update: " + text); }
@@ -23,30 +25,17 @@ namespace SouthTray
         // the signer is NordVPN (see above); why not, otherwise
         static string Publisher(string file)
         {
-            X509Certificate2Holder s = new X509Certificate2Holder(Authenticode.Signer(file));
-            if (s.Cert == null) return "not signed";
-            string cn = s.Part("CN"), o = s.Part("O"), c = s.Part("C");
-            if (!string.Equals(cn, "nordvpn s.a.", StringComparison.OrdinalIgnoreCase) || !string.Equals(o, "nordvpn s.a.", StringComparison.OrdinalIgnoreCase) || c != "PA") return "signed by " + s.Cert.Subject;
             string app = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "NordVPN\\NordVPN.exe");
-            X509Certificate2Holder a = new X509Certificate2Holder(File.Exists(app) && Authenticode.Verify(app) == Authenticode.Valid ? Authenticode.Signer(app) : null);
-            if (a.Cert != null && !string.Equals(a.Cert.Subject, s.Cert.Subject, StringComparison.Ordinal)) return "signed by " + s.Cert.Subject + ", not by the publisher of the installed NordVPN (" + a.Cert.Subject + ")";
-            return "";
+            return Compare(Authenticode.Signer(file), File.Exists(app) && Authenticode.Verify(app) == Authenticode.Valid ? Authenticode.Signer(app) : null);
         }
-        sealed class X509Certificate2Holder
+        internal static string Compare(System.Security.Cryptography.X509Certificates.X509Certificate2 installer, System.Security.Cryptography.X509Certificates.X509Certificate2 installed)
         {
-            public readonly System.Security.Cryptography.X509Certificates.X509Certificate2 Cert;
-            public X509Certificate2Holder(System.Security.Cryptography.X509Certificates.X509Certificate2 c) { Cert = c; }
-            // one part of the subject (RFC 4514 parsing by Windows)
-            public string Part(string name)
-            {
-                if (Cert == null) return "";
-                foreach (string p in Cert.SubjectName.Decode(System.Security.Cryptography.X509Certificates.X500DistinguishedNameFlags.UseNewLines).Split('\n'))
-                {
-                    int eq = p.IndexOf('=');
-                    if (eq > 0 && p.Substring(0, eq).Trim() == name) return p.Substring(eq + 1).Trim().Trim('"');
-                }
-                return "";
-            }
+            if (installer == null) return "not signed";
+            string cn = Authenticode.Part(installer, "CN"), o = Authenticode.Part(installer, "O"), c = Authenticode.Part(installer, "C");
+            if (!string.Equals(cn, "nordvpn s.a.", StringComparison.OrdinalIgnoreCase) || !string.Equals(o, "nordvpn s.a.", StringComparison.OrdinalIgnoreCase) || c != "PA") return "signed by " + installer.Subject;
+            if (installed == null) return "the signature of the installed NordVPN.exe could not be confirmed, so there is nothing to compare with. Install the update from nordvpn.com";
+            if (!string.Equals(installed.Subject, installer.Subject, StringComparison.Ordinal)) return "signed by " + installer.Subject + ", not by the publisher of the installed NordVPN (" + installed.Subject + ")";
+            return "";
         }
 
         public static int Run()
@@ -56,18 +45,22 @@ namespace SouthTray
             bool running = false;
             try
             {
+                string pending = PendingUpdate.Blocks();
+                if (pending.Length > 0) { Note("not started - " + pending); return 8; }
+                HelperFolder.Check();
+                PendingUpdate.Clean();
                 string installed;
                 NordFeed.Release r = NordFeed.Newer(out installed);
                 if (r == null) { Note("NordVPN " + installed + " is the newest version"); return 0; }
                 Uri url;
                 if (!Uri.TryCreate(r.Url, UriKind.Absolute, out url) || url.Scheme != "https" || !NordFeed.Hosts(url)) throw new Exception("installer not from https://...nordcdn.com: " + r.Url);
-                if (!Regex.IsMatch(r.Hash, "^[0-9A-Fa-f]{64}$")) throw new Exception("the feed gives no SHA-256 for the installer");
+                if (!Regex.IsMatch(r.Hash, @"\A[0-9A-Fa-f]{64}\z")) throw new Exception("the feed gives no SHA-256 for the installer");
                 if (Array.IndexOf(Arguments, r.Arguments.Trim()) < 0) throw new Exception("unexpected installer arguments: \"" + r.Arguments + "\" (SouthTray runs it only with " + string.Join(" or ", Arguments) + ")");
                 folder = Path.Combine(ResetPaths.Updates, Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(folder);
                 file = Path.Combine(folder, "NordVPNInstall-" + r.Version + ".exe");
                 Note("downloading NordVPN " + r.Version + " (installed: " + installed + ") from " + url.GetLeftPart(UriPartial.Path));
-                SafeHttp.Download(url.AbsoluteUri, NordFeed.Hosts, 600L * 1048576, file, 60000);
+                SafeHttp.Download(url.AbsoluteUri, NordFeed.Hosts, 600L * 1048576, file, 60000, 15 * 60000);
                 string hash;
                 using (FileStream fs = File.OpenRead(file))
                 using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create()) hash = BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "");
@@ -83,9 +76,11 @@ namespace SouthTray
                 using (Process p = Process.Start(si))
                 {
                     running = true;
+                    try { PendingUpdate.Write(p, folder); } catch (Exception ex) { Note("the running installer could not be recorded: " + ex.Message); }
                     if (!p.WaitForExit(30 * 60000)) { Note("the installer is still running after 30 minutes - its outcome is not known yet (installed now: " + NordFeed.Installed + ")"); return 8; }
                     running = false;
                     code = p.ExitCode;
+                    try { PendingUpdate.Clear(); } catch (Exception ex) { Note("the record of the installer could not be removed: " + ex.Message); }
                 }
                 string now = NordFeed.Installed;
                 bool updated = now == r.Version;

@@ -91,7 +91,7 @@ namespace SouthTray
     {
         public string Key = "", Name = "", Service = "";
         public int Pid; public bool Ended;
-        public DateTime FirstSeen, LastSeen;
+        public double FirstAt, LastAt;
         public ProcessSample First, Last;
         public double CpuNow;                                               // % of the whole PC in the last interval
     }

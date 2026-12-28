@@ -36,13 +36,15 @@ namespace SouthTray
         DateTime whereTime = DateTime.MinValue, panelHidden = DateTime.MinValue, lastProbe = DateTime.MinValue, lastRecovery = DateTime.MinValue;
         bool lookupRunning, probing, checking, polling;
         int fails, connectionRevision;
-        void InvalidateChecks()
+        // otherTunnel: the connection itself changed. Otherwise a known "no traffic" stays until a check says better.
+        void InvalidateChecks(bool otherTunnel)
         {
             connectionRevision++;
             fails = pastLooks = 0;
-            Unhealthy = false;
+            // a break just noticed stays noticed: NordVPN's tunnel goes in two steps, first its routes, then its adapter
+            if (otherTunnel) { Unhealthy = false; lostAt = DateTime.MinValue; }
             Where = null;
-            whereTime = lastProbe = lostAt = ovpnDownSince = DateTime.MinValue;
+            whereTime = lastProbe = ovpnDownSince = DateTime.MinValue;
         }
 
         void OnAddressChange(object sender, EventArgs args)
@@ -70,7 +72,8 @@ namespace SouthTray
             icon.MouseClick += OnClick;
             icon.MouseDoubleClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) { click.Stop(); Toggle(); } };
             click.Tick += delegate { click.Stop(); ShowPanel(); };
-            poll.Interval = 5000; poll.Tick += delegate { Tick(); }; poll.Start();
+            block.Changed = delegate { Post(RefreshVisuals); };
+            poll.Interval = 1000; poll.Tick += delegate { poll.Interval = 5000; Tick(); }; poll.Start();      // the first look soon: is the VPN there?
             NetworkChange.NetworkAddressChanged += OnAddressChange;
             SystemEvents.UserPreferenceChanged += OnUserPreference;
             MeshSetting = Nord.MeshSetting();
@@ -79,10 +82,11 @@ namespace SouthTray
             ThreadPool.QueueUserWorkItem(delegate
             {
                 bool ready; string outdated, problem;
+                TakeOverAppStart();
                 ResetSetup.Check(out ready, out outdated, out problem);
                 Post(delegate { ResetReady = ready; ResetOutdated = outdated; ResetProblem = problem; ResetChecked = true; RefreshVisuals(); });
                 Log.Write("started " + AppInfo.Version + " (close the NordVPN app automatically: " + (Preferences.CloseNordApp ? "yes" : "no") + "; reset task: " +
-                          (ready ? "ready" + (outdated.Length > 0 ? ", but " + outdated : "") : problem.Length > 0 ? problem : "MISSING - \"Set up reset\" in the window") +
+                          (ready ? "ready" + (outdated.Length > 0 ? ", but " + outdated : "") : problem.Length > 0 ? problem : (outdated.Length > 0 ? "NOT usable: " + outdated : "MISSING") + " - \"Set up reset\" in the window") +
                           "; helper: " + ResetSetup.HelperText() + "; extras task: " + (ExtrasTask.TakesWishes ? "ready" : ExtrasTask.Exists ? "not usable (not SouthTray's, or older)" : "not set up") +
                           "; extras kept off: " + (Preferences.KeepOff == Extra.None ? "none (SouthTray leaves NordVPN's extras alone)" : NordExtras.Names(Preferences.KeepOff)) + (Paths.Portable ? "; portable, settings in " + Paths.DataDirectory : "") + ")");
             });
@@ -131,6 +135,7 @@ namespace SouthTray
         public void ExtrasChanged() { Maintain(true, true); }
         void Maintain(bool skipUpdate, bool now)
         {
+            if (quitting) return;
             if (maintaining) { maintenancePending = true; immediatePending |= now; return; }
             maintaining = true;
             Extra off = Preferences.KeepOff;
@@ -138,9 +143,9 @@ namespace SouthTray
             bool checkUpdate = !skipUpdate && (off & Extra.Updater) != 0 && DateTime.Now >= nextUpdateCheck;
             ThreadPool.QueueUserWorkItem(delegate
             {
-                List<string> on = new List<string>(), fromAccount = new List<string>(), accountOff = new List<string>();
-                bool services = false, giveBack = false, task = false; string update = null, updateProblem = "", installed = "", settingsProblem = "";
-                if (!skipUpdate) KeepAppStartLocked();
+                List<string> on = new List<string>(), fromAccount = new List<string>(), accountOff = new List<string>(), returned = new List<string>();
+                bool services = false, giveBack = false, task = false, updating = false, window = false; string update = null, updateProblem = "", installed = "", settingsProblem = "";
+                if (!skipUpdate) KeepAppStartLocked(0);
                 try
                 {
                     string state;
@@ -155,17 +160,21 @@ namespace SouthTray
                     if ((off & Extra.Analytics) != 0 && NordExtras.Consent != NordExtras.EssentialOnly) services = true;
                     on = NordExtras.SwitchesOn(off, out settingsProblem);
                     if ((off & (Extra.ThreatProtection | Extra.DarkWebMonitor)) == 0) settingsProblem = "";
-                    // switches the NordVPN app takes from the Nord account: shown, not changed. Off now (in the account, or
-                    // the extra is ticked): forgotten.
+                    // switches that came back on after SouthTray had switched them off (the NordVPN app sets some from the
+                    // Nord account): shown, not changed. Seen off now, or the extra is ticked: forgotten. Settings that
+                    // cannot be read say nothing.
                     List<string> account = Preferences.AccountSwitches;
-                    fromAccount = on.FindAll(account.Contains);
-                    on.RemoveAll(account.Contains);
+                    returned = settingsProblem.Length > 0 ? returned : ConnectionCoordinator.Returned(Preferences, on, DateTime.Now);
+                    fromAccount = on.FindAll(delegate(string k) { return account.Contains(k) || returned.Contains(k); });
+                    on.RemoveAll(fromAccount.Contains);
                     if (settingsProblem.Length == 0) accountOff = account.FindAll(delegate(string k) { return !fromAccount.Contains(k); });
                     // switches SouthTray switched off, of extras that may run again now: they are switched on again
                     foreach (string k in NordExtras.SwitchedOffBySouthTray(Extra.All & ~off)) on.Add("on again: " + k);
                     if (NordExtras.ProtocolPending(protocol)) on.Add("protocol");
                     // only a helper of this version: it changes NordVPN's settings at known keys only, in one transaction
-                    task = ExtrasTask.TakesWishes && ResetSetup.HelperLevel() >= AppInfo.HelperLevel;
+                    task = ExtrasTask.TakesWishes;
+                    updating = PendingUpdate.Blocks().Length > 0;
+                    DateTime started; Nord.AppRunning(out window, out started);
                 }
                 catch (Exception ex) { settingsProblem = ex.Message; Log.Write("check of NordVPN's extras failed: " + ex.Message); }
                 if (checkUpdate)
@@ -184,6 +193,7 @@ namespace SouthTray
                         return;
                     }
                     ExtrasOn = on; ExtrasFromAccount = fromAccount; ExtrasTaskReady = task; ExtrasProblem = settingsProblem;
+                    if (returned.Count > 0) ConnectionCoordinator.LeaveReturned(Preferences, returned);
                     if (accountOff.Count > 0 && !Busy)
                     {
                         Preferences.AccountSwitches = Preferences.AccountSwitches.FindAll(delegate(string k) { return !accountOff.Contains(k); });
@@ -215,9 +225,10 @@ namespace SouthTray
                     }
                     // the services at once; the settings only while NordVPN's VPN is off. By itself at most every 10 minutes,
                     // so that a step that keeps failing does not run over and over; at once after a change in the window.
-                    if (task && !Busy && (now || (DateTime.Now - lastExtrasRun).TotalMinutes >= 10))
+                    // Nothing while a NordVPN update is being installed; the settings not by itself while NordVPN's window is open.
+                    if (task && !updating && !Busy && (now || (DateTime.Now - lastExtrasRun).TotalMinutes >= 10))
                     {
-                        bool settings = on.Count > 0 && !State.NordTunnelUp && (now || ExtrasSettingsAllowed());
+                        bool settings = on.Count > 0 && !State.NordTunnelUp && (now || (!window && ExtrasSettingsAllowed()));
                         if (services || giveBack || settings) RunExtras(false, settings);
                     }
                     RefreshVisuals();
@@ -287,7 +298,11 @@ namespace SouthTray
         {
             // At sign-in (see the constructor), once openvpn has been looked for
             if (Busy) { startup.Start(); return; }
-            bool mesh = Preferences.CloseNordApp && MeshSetting == true && !State.Mesh && !Nord.AppRunning() && Nord.Installed;
+            restorePending = false;
+            // Meshnet: also when the NordVPN app is to stay open - while SouthTray starts with Windows, it keeps NordVPN's own
+            // start at sign-in off, and nothing else would start the app then
+            bool startsWithWindows = false; try { startsWithWindows = Autostart.Enabled; } catch { }
+            bool mesh = (Preferences.CloseNordApp || startsWithWindows) && MeshSetting == true && !State.Mesh && !Nord.AppRunning() && Nord.Installed;
             bool vpn = Preferences.RestoreOnStartup && !State.HasTunnel && !OpenVpn.Running;
             if (!mesh && !vpn) return;
             Target last = Preferences.Last;
@@ -296,13 +311,15 @@ namespace SouthTray
             {
                 Preferences.RefreshPreferences();
                 vpn = vpn && Preferences.RestoreOnStartup;
+                mesh = mesh && Nord.MeshSetting() == true && !Nord.GetState().Mesh && !Nord.AppRunning();       // someone else may have started it meanwhile
                 if (!vpn && !mesh) return;
                 last = Preferences.Last;
                 if (!Coordinator.WaitForNetwork(180)) throw new Exception("No network after the start: the " + (vpn ? "VPN" : "Meshnet") + " was not restored. Connect by hand.");
                 List<string> done = new List<string>();
                 // NordVPN's own connect starts the app, which brings Meshnet back too; for OpenVPN, Meshnet goes first
                 if (mesh && (!vpn || Preferences.OpenVpnMode)) { try { Coordinator.Meshnet(null); done.Add(Coordinator.Result); } catch (Exception ex) { done.Add("Meshnet not restored: " + ex.Message); } }
-                if (vpn && !Nord.GetState().NordTunnelUp && !OpenVpn.Connected)
+                // NordVPN's app may have set up its own tunnel meanwhile; with OpenVPN chosen, connecting replaces it
+                if (vpn && !OpenVpn.Connected && (Preferences.OpenVpnMode || !Nord.GetState().NordTunnelUp))
                 {
                     Coordinator.ConnectAny(last);
                     done.Add("Restored after the start: " + Coordinator.Result);
@@ -421,15 +438,39 @@ namespace SouthTray
             return dark ? Color.FromArgb(0x8A, 0x8A, 0x8A) : Color.FromArgb(0x94, 0x94, 0x94);                             // grey: not connected
         }
 
+        // the text shown over the icon: name and version, below it the state. Windows takes 127 characters, NotifyIcon.Text of
+        // the .NET Framework only 63: the longer text goes past that check, and is shortened if that should not work
+        internal static string TipText(string state, int most)
+        {
+            string t = "SouthTray " + AppInfo.Version + "\n" + state;
+            return t.Length > most ? t.Substring(0, most - 3) + "..." : t;
+        }
+        string tipShown = "";
+        void SetTip(string state)
+        {
+            string full = TipText(state, 127);
+            if (full == tipShown) return;
+            tipShown = full;
+            if (full.Length > 63)
+                try
+                {
+                    const System.Reflection.BindingFlags hidden = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+                    System.Reflection.FieldInfo text = typeof(NotifyIcon).GetField("text", hidden);
+                    System.Reflection.MethodInfo update = typeof(NotifyIcon).GetMethod("UpdateIcon", hidden, null, new Type[] { typeof(bool) }, null);
+                    if (text != null && update != null) { text.SetValue(icon, full); if (icon.Visible) update.Invoke(icon, new object[] { true }); return; }
+                }
+                catch (Exception ex) { Log.Write("the long tooltip was not set: " + (ex.InnerException ?? ex).Message); }
+            icon.Text = TipText(state, 63);
+        }
         public void RefreshVisuals()
         {
-            bool bad = State.HasTunnel && Unhealthy, past = State.RouteWarning && !bad;
+            bool bad = State.HasTunnel && Unhealthy, past = (State.RouteWarning || Stale && State.HasTunnel) && !bad;
             string key = (Busy ? "b" : bad ? "x" : past ? "p" : State.HasTunnel ? "c" : "d") + (State.Mesh ? "m" : "");
             Icon ic;
             if (!icons.TryGetValue(key, out ic)) { ic = MakeIcon(Busy || past, State.HasTunnel, Unhealthy, State.Mesh); icons[key] = ic; }
             icon.Icon = ic;
-            string tip = Busy ? BusyText : bad ? "VPN: no traffic passes" + (State.SelectiveRouting ? " through the tunnel" : "") : past ? State.RouteMessage : "VPN " + (State.SelectiveRouting ? "connected (OpenVPN, listed networks only)" : State.OpenVpnTunnelUp ? "connected (OpenVPN)" : State.NordTunnelUp ? "connected" : "not connected") + WhereText(" - ") + (State.Mesh ? " - Meshnet on" : "");
-            icon.Text = tip.Length > 63 ? tip.Substring(0, 60) + "..." : tip;
+            string tip = Busy ? BusyText : bad ? "VPN: no traffic passes" + (State.SelectiveRouting ? " through the tunnel" : "") : Stale ? StaleText : past ? State.RouteMessage : "VPN " + (State.SelectiveRouting ? "connected (OpenVPN, listed networks only)" : State.OpenVpnTunnelUp ? "connected (OpenVPN)" : State.NordTunnelUp ? "connected" : "not connected") + WhereText(" - ") + (State.Mesh ? " - Meshnet on" : "");
+            SetTip(tip);
             if (panel != null && panel.Visible) panel.RefreshView();
             UpdateNotices();
         }
@@ -438,15 +479,137 @@ namespace SouthTray
         //   progress   while connecting (yellow), then "Connected ..." for two seconds (green)
         //   alert      the connection broke or could not be set up (red): stays until the user clicks it. When the connection
         //              is back, a line says so; the notification stays
+        //   warning    the VPN was connected by choice, so the user counts on it, but it is not there (orange, in the place of
+        //              progress): after the start until it is restored, while an action sets it up again or switches it, and
+        //              when it stays off, e.g. after a reset. Not while an alert says so already
         Notice progress, alert;
         string connecting = "";                                 // the action that connects, while it runs
+        bool connectingWanted;                                  // ... and the VPN was wanted before it, not only by it
+        bool looked;                                            // the first look is done: an openvpn that still runs has been found
+        bool restorePending = true;                             // the start has not yet looked whether to connect again
+        DateTime missingSince = DateTime.MinValue; bool missingSeen; string warned = "";
+        const string UntilConnected = "Until it is connected, traffic may go out without the VPN.", UntilAllowed = "Until it is connected, traffic is blocked.";
+
+        // ---- "Block traffic while the VPN is interrupted" (TrafficBlock). The block is set as long as the VPN is wanted, also
+        // while it is connected: then nothing gets out in the moment the tunnel goes. It is released by Disconnect, by
+        // "Allow traffic now", by a reset the user asks for, and when SouthTray ends.
+        readonly TrafficBlock block = new TrafficBlock();
+        bool blockReleased;                                     // the user allowed traffic, until the VPN is connected again
+        public const string AllowCaption = "Allow traffic now";
+        // the block to have now, null for none
+        internal static string BlockFor(Settings p, NetState st, bool released, bool openVpnRuns, string applied)
+        {
+            if (!p.BlockInterrupted || !p.RestoreOnStartup || released) return null;
+            // the ways to route: what the tunnel has that is up, else what the next connection uses. NordVPN's has everything
+            string policy = st.NordTunnelUp ? "" : openVpnRuns && applied.Length > 0 ? applied : p.OpenVpnMode ? OpenVpn.BypassKey(p) : "";
+            string scope = BlockScope.FromPolicy(policy);
+            return scope == "only" ? null : scope;
+        }
+        void UpdateBlock()
+        {
+#if TESTHOOKS
+            if (LookingOnly) return;
+#endif
+            if (quitting && leaving) return;
+            if (blockReleased && !Busy && State.Verified) blockReleased = false;
+            bool runs = OpenVpn.Running;
+            block.Want(BlockFor(Preferences, State, blockReleased, runs, runs ? OpenVpn.AppliedBypass() : ""));
+        }
+        // traffic that belongs into the tunnel is held back right now
+        public bool Blocked { get { return BlockIsOn && (!State.HasTunnel || State.Changing); } }
+#if TESTHOOKS
+        bool testBlock;
+        bool BlockIsOn { get { return LookingOnly ? testBlock : block.On; } }
+#else
+        bool BlockIsOn { get { return block.On; } }
+#endif
+        public bool BlockNeedsSetup { get { return block.NeedsSetup; } }
+        public string BlockProblem { get { return block.Problem; } }
+        public string TrafficText { get { return BlockIsOn ? "traffic is blocked" : "traffic goes out directly"; } }
+        // still blocked, and the user has not said yet that traffic may go out
+        public bool CanAllow { get { return Blocked && !blockReleased; } }
+        public void AllowTraffic()
+        {
+            if (blockReleased) return;                          // the button is on its way out
+            Log.Write("traffic allowed without the VPN, until it is connected again");
+            blockReleased = true; missingSeen = true;
+            UpdateBlock(); RefreshVisuals();
+        }
+        // the tick box
+        public void BlockChosen(bool on)
+        {
+            if (on && !BlockTask.Usable(BlockTask.Info) && !SetUpBlock()) { RefreshVisuals(); return; }
+            Preferences.BlockInterrupted = on; Preferences.Save();
+            Log.Write("block traffic while the VPN is interrupted: " + (on ? "yes" : "no"));
+            blockReleased = false;
+            UpdateBlock(); RefreshVisuals();
+        }
+        // asks, then sets up the helper and its task; false when the user does not want to
+        public bool SetUpBlock()
+        {
+            if (Busy) return false;
+            bool owned = panel != null && panel.Visible;
+            if (owned) panel.DialogOpen = true;
+            DialogResult answer;
+            try
+            {
+                answer = MessageBox.Show(owned ? (IWin32Window)panel : null, "SouthTray can hold back the traffic that belongs into the VPN tunnel whenever the tunnel is not there. " +
+                    "After a break or a restart the PC is then offline until the VPN is back, or until you press \"" + AllowCaption + "\" or \"Disconnect\". Local networks, the networks you excluded, and security tools stay reachable.\n\n" +
+                    "Windows asks for administrator rights once. SouthTray then:\n" +
+                    "  - puts its helper in " + ResetPaths.AdminExe + "\n" +
+                    "  - sets up the scheduled task \"" + ResetPaths.BlockTaskPath + "\" for your account. SouthTray starts it (it has no trigger) while the VPN is wanted. It sets filters in Windows that disappear when it ends, " +
+                    "at the latest two minutes after SouthTray has stopped, or with a restart.\n\nSet it up now?", "SouthTray", MessageBoxButtons.OKCancel, MessageBoxIcon.Information);
+            }
+            finally { if (owned) { panel.DialogOpen = false; panel.Touch(); } }
+            if (answer != DialogResult.OK) { Message = "Traffic is not blocked: the task for it was not set up."; return false; }
+            Run("Setting up SouthTray's helper ...", delegate
+            {
+                string sid = WindowsAccount();
+                string problem = ResetSetup.Request((ResetSetup.CheckedOurs ? "--setup-reset " + sid : "--setup-block " + sid) + (ExtrasTask.Ours ? " --with-extras" : "") + " --with-block");
+                bool ready; string outdated, conflict;
+                ResetSetup.Check(out ready, out outdated, out conflict);
+                Post(delegate { ResetReady = ready; ResetOutdated = outdated; ResetProblem = conflict; });
+                if (!BlockTask.Usable(BlockTask.Info)) throw new Exception("Traffic is not blocked: the task for it was not set up" + (problem.Length > 0 ? ": " + problem : "."));
+                Log.Write("helper set up: " + ResetPaths.AdminExe + ", task " + ResetPaths.BlockTaskPath);
+                block.Again();
+                Coordinator.Result = "Traffic is now blocked while the VPN is interrupted.";
+            });
+            return true;
+        }
+        static string WindowsAccount() { using (System.Security.Principal.WindowsIdentity me = System.Security.Principal.WindowsIdentity.GetCurrent()) return me.User.Value; }
+        // tasks that exist are renewed with the others: all of them run the same helper
+        static string WithBlock { get { return BlockTask.OursIn(BlockTask.Info) ? " --with-block" : ""; } }
+
+        // "": the VPN is there, or nobody counts on it
+        internal static string MissingText(bool wanted, NetState st, bool restoring, bool blocked = false)
+        {
+            if (!wanted || st.HasTunnel && !st.Changing) return "";
+            if (st.Changing) return "VPN not connected yet\n" + st.RouteMessage + ".";
+            if (blocked) return restoring ? "VPN not connected yet\nTraffic is blocked until SouthTray restores it." : "VPN not connected\nTraffic is blocked until the VPN is back.";
+            return restoring ? "VPN not connected yet\nTraffic goes out directly until SouthTray restores it."
+                             : "VPN not connected\nTraffic goes out directly. Click to open SouthTray.";
+        }
+        // the warning to show now: after the start at once, later only when it lasts (a change of server takes a moment, and a
+        // break is confirmed first, see ConfirmBreak), and not again once the user has seen it
+        string WarningNow()
+        {
+            string text = looked ? MissingText(Preferences.RestoreOnStartup, State, restorePending, Blocked) : "";
+            if (text.Length == 0) { missingSince = DateTime.MinValue; missingSeen = false; warned = ""; return ""; }
+            if (missingSince == DateTime.MinValue) missingSince = DateTime.Now;
+            if (PanelOpen && !restorePending) missingSeen = true;                               // the window says it, too
+            if (missingSeen && !Blocked || lostAt != DateTime.MinValue || alertText.Length > 0 && alertOpen) return "";
+            return restorePending || (DateTime.Now - missingSince).TotalSeconds >= 4 ? text : "";
+        }
         string alertText = ""; bool alertOpen;                  // alertOpen: what it reports is not over yet
         bool PanelOpen { get { return panel != null && !panel.IsDisposed && panel.Visible && panel.Opacity > 0; } }
         void UpdateNotices()
         {
 #if TESTHOOKS
-            if (LookingOnly) return;
+            if (LookingOnly && !TestNotices) return;
 #endif
+            UpdateBlock();
+            string allow = CanAllow ? AllowCaption : "";
+            string warning = WarningNow();
             if (alertOpen && !Busy && State.HasTunnel && !Unhealthy && !State.RouteWarning) { alertOpen = false; if (alertText.Length > 0) alertText += "\nConnected again at " + DateTime.Now.ToString("HH:mm") + "."; }
             if (PanelOpen)
             {
@@ -456,16 +619,21 @@ namespace SouthTray
             }
             if (alertText.Length > 0)
             {
-                if (alert == null) { alert = new Notice(); alert.Clicked = delegate { alertText = ""; alert.Vanish(); UpdateNotices(); }; }
-                alert.Set(alertText, NoticeKind.Problem, 0, 0);
+                if (alert == null) { alert = new Notice(); alert.Clicked = delegate { alertText = ""; missingSeen = true; alert.Vanish(); UpdateNotices(); }; alert.ButtonClicked = AllowTraffic; }
+                alert.Set(alertText, NoticeKind.Problem, 0, 0, allow);
             }
-            if (connecting.Length > 0 && Busy) ShowProgress(connecting, NoticeKind.Wait, 0);
-            else if (progress != null && progress.Visible) { if (progress.Kind == NoticeKind.Wait) progress.Vanish(); else progress.Place(alert != null ? alert.Taken : 0); }
+            if (connecting.Length > 0 && Busy) ShowProgress(connecting + (connectingWanted ? "\n" + (Blocked ? UntilAllowed : UntilConnected) : ""), connectingWanted ? NoticeKind.Warning : NoticeKind.Wait, 0);
+            else if (warning.Length > 0)
+            {
+                if (warning != warned) { warned = warning; Log.Write("notification: " + warning.Replace("\n", ". ")); }
+                ShowProgress(warning, NoticeKind.Warning, 0);
+            }
+            else if (progress != null && progress.Visible) { if (progress.Kind != NoticeKind.Done) progress.Vanish(); else progress.Place(alert != null ? alert.Taken : 0); }
         }
         void ShowProgress(string text, NoticeKind kind, int ms)
         {
-            if (progress == null) { progress = new Notice(); progress.Clicked = delegate { if (!PanelOpen) { panelHidden = DateTime.MinValue; ShowPanel(); } }; }
-            progress.Set(text, kind, ms, alert != null ? alert.Taken : 0);
+            if (progress == null) { progress = new Notice(); progress.Clicked = delegate { if (connecting.Length == 0 && !restorePending) missingSeen = true; if (!PanelOpen) { panelHidden = DateTime.MinValue; ShowPanel(); } }; progress.ButtonClicked = AllowTraffic; }
+            progress.Set(text, kind, ms, alert != null ? alert.Taken : 0, kind == NoticeKind.Warning && CanAllow ? AllowCaption : "");
         }
         void Alert(string title, string text)
         {
@@ -499,21 +667,75 @@ namespace SouthTray
         // The connection was up and is not any more, without an action of SouthTray: told at once while openvpn itself says
         // that it reconnects, otherwise when the next look still finds no connection.
         DateTime lostAt = DateTime.MinValue; bool lostOvpn; int pastLooks;
+        bool wantedWhileUp;                                     // connected by choice, when the tunnel was last seen up
+        // a "--do ... disconnect" by another process: it takes the choice back before it disconnects
+        bool MeantToEnd { get { return wantedWhileUp && !Preferences.RestoreOnStartup; } }
         void WatchForBreak(NetState before, NetState now)
         {
-            if (now.HasTunnel) { lostAt = DateTime.MinValue; return; }
+            if (now.HasTunnel) { lostAt = DateTime.MinValue; nordLost = 0; wantedWhileUp = Preferences.RestoreOnStartup; return; }
             if (!before.HasTunnel) return;
-            if (now.OpenVpnState.Length > 0) Broken("OpenVPN lost its connection and sets it up again. Until then traffic goes out directly.");
+            nordLost = before.NordTunnelUp ? 1 : 0;
+            if (now.OpenVpnState.Length > 0) Broken("OpenVPN lost its connection and sets it up again. Until then " + TrafficText + ".");
             else { lostAt = DateTime.Now; lostOvpn = before.OpenVpnTunnelUp; }
+        }
+        // The NordVPN app sets its tunnel up again by itself. SouthTray ends that app while the VPN is connected, though, and
+        // then nobody does when the service loses the tunnel (it was restarted, or crashed): SouthTray connects again, once.
+        int nordLost;                                           // looks since NordVPN's tunnel went without an action, 0: nothing to repair
+        bool nordAsking;
+        internal enum Repair { Drop, Wait, Connect }
+        // lastWord: what the app reported last before it ended. "Disconnected" means that the user, or the app, meant it.
+        internal static Repair RepairFor(Settings p, NetState st, bool appRuns, string lastWord, bool serviceRuns, bool network)
+        {
+            if (!p.RestoreOnStartup || p.OpenVpnMode || st.HasTunnel || appRuns || lastWord != "Connected") return Repair.Drop;
+            return serviceRuns && network ? Repair.Connect : Repair.Wait;
+        }
+        // at each look: after three of them (10 to 15 s) without the tunnel
+        void RepairNord()
+        {
+            if (nordLost == 0) return;
+            if (State.HasTunnel || !Preferences.RestoreOnStartup || Preferences.OpenVpnMode) { nordLost = 0; return; }
+            if (nordLost < 4) { nordLost++; return; }
+            if (nordAsking) return;
+            nordAsking = true;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                bool app = true, service = false, network = false; string word = "", unread = "";
+                try
+                {
+                    app = Nord.AppRunning();
+                    Nord.AppEvent last = Nord.LastEvent(Paths.NordLogs, out unread);
+                    if (last != null) word = last.State;
+                    string state; bool? running;
+                    NordExtras.ServiceOn("nordvpn-service", out state, out running);
+                    service = running == true;
+                    // a gateway need not answer a ping
+                    network = service && (Nord.LocalNetworkUp() || Nord.Probe());
+                }
+                catch (Exception ex) { Log.Write("the lost NordVPN connection could not be looked at: " + ex.Message); }
+                Post(delegate
+                {
+                    nordAsking = false;
+                    if (nordLost == 0 || Busy || quitting) return;
+                    Repair r = RepairFor(Preferences, State, app, word, service, network);
+                    if (r == Repair.Wait) return;                                       // the next look asks again
+                    if (r == Repair.Drop)
+                    {
+                        nordLost = 0;
+                        if (!State.HasTunnel) Log.Write("NordVPN's tunnel is gone; not connected again by itself: " + (app ? "the NordVPN app runs and looks after it" : word.Length > 0 ? "the app last reported " + word : "what the app last reported is not known" + (string.IsNullOrEmpty(unread) ? "" : " (" + unread + ")")));
+                        return;
+                    }
+                    Recover("NordVPN lost its connection.", true);
+                });
+            });
         }
         void ConfirmBreak()
         {
             if (lostAt != DateTime.MinValue && (DateTime.Now - lostAt).TotalSeconds > 3)
             {
                 lostAt = DateTime.MinValue;
-                if (!(lostOvpn && OpenVpn.EndedOnPurpose)) Broken("The VPN is not connected any more: traffic goes out directly.");      // "--do ovpn-disconnect" meant it
+                if (!(lostOvpn && OpenVpn.EndedOnPurpose) && !MeantToEnd) Broken("The VPN is not connected any more: " + TrafficText + ".");      // "--do ovpn-disconnect" meant it
             }
-            pastLooks = State.RouteWarning && !Unhealthy ? pastLooks + 1 : 0;
+            pastLooks = State.RouteWarning && !State.Changing && !Unhealthy ? pastLooks + 1 : 0;
             if (pastLooks == 2) Broken(State.RouteMessage);
         }
 
@@ -538,14 +760,25 @@ namespace SouthTray
             st.SelectiveRouting = st.OpenVpnTunnelUp && !st.NordTunnelUp && OpenVpn.AppliedOnly;
             if (st.NordTunnelUp && !st.OpenVpnTunnelUp) st.Route = Nord.Route("1.1.1.1", false, st.Tap);
             else if (st.OpenVpnTunnelUp && !st.NordTunnelUp) st.Route = OpenVpn.CheckRoute();
+            st.Changing = st.NordTunnelUp && Nord.Working();
             return st;
+        }
+        // no look at the network has succeeded for a minute: what is shown is old
+        public bool Stale;
+        DateTime sampled = DateTime.Now;
+        public string StaleText { get { return "VPN state not checked since " + sampled.ToString("HH:mm"); } }
+        void NoSample()
+        {
+            if (Busy || Stale || (DateTime.Now - sampled).TotalSeconds < 60) return;
+            Stale = true; Log.Write(StaleText); RefreshVisuals();
         }
         bool actionEnded;                                       // the state after an action: what it did was meant
         void UpdateState(bool force) { UpdateState(ReadState(), force); }
         void UpdateState(NetState st, bool force)
         {
-            bool changed = !st.Same(State); NetState before = State;
-            if (changed) InvalidateChecks();
+            bool changed = !st.Same(State) || Stale; NetState before = State;
+            sampled = DateTime.Now; Stale = false;
+            if (changed) InvalidateChecks(!st.SameTunnel(State));
             State = st;
             if (!Busy && !actionEnded) WatchForBreak(before, st);
             if (changed || force) { RefreshVisuals(); Lookup(changed ? 2500 : 0); }
@@ -575,9 +808,11 @@ namespace SouthTray
         // Every 5 s. What may take a while - finding openvpn's management interface (up to 2.5 s when it does not answer),
         // reading the adapters - runs on a worker thread; the rest continues on the window thread with the result.
         DateTime leftoversSeen = DateTime.MinValue; int leftoversShown;      // openvpn processes left behind, looked for every minute
+        bool settingsUnread;                    // settings.txt could not be read at the last look: nothing is changed by itself
         void Tick(bool restore = false)
         {
-            if (Busy || polling) return;
+            block.Beat();
+            if (Busy || polling || quitting) { if (restore) startup.Start(); return; }
             polling = true;
             int revision = connectionRevision;
             ThreadPool.QueueUserWorkItem(delegate
@@ -590,7 +825,7 @@ namespace SouthTray
                     OpenVpn.Attach(Preferences);                            // an openvpn started earlier, or by "--do"
                     if ((DateTime.Now - leftoversSeen).TotalSeconds > 60) { leftoversSeen = DateTime.Now; swept = OpenVpn.SweepLeftovers(45); leftovers = OpenVpn.LeftoverCount; }
                     st = ReadState();
-                    if (Nord.HiddenStartPending) KeepAppStart(false);       // the app SouthTray started without its window is gone
+                    if (AppStart.MinimizedPending) KeepAppStart(false);     // also after a start by "--do", or by a SouthTray that has ended
                 }
                 catch (Exception ex) { Log.Write("state not readable: " + ex.Message); }
                 finally
@@ -600,12 +835,20 @@ namespace SouthTray
                     {
                         polling = false;
                         if (restore && (Busy || st == null || revision != connectionRevision)) startup.Start();
-                        if (st == null || Busy || revision != connectionRevision) return;
-                        try { Preferences.RefreshPreferences(); }
-                        catch (Exception ex) { Log.Write("Cannot reload preferences: " + ex.Message); if (restore) startup.Start(); return; }
+                        if (st == null) NoSample();
+                        if (st == null || Busy || quitting || revision != connectionRevision) return;
+                        try { Preferences.RefreshPreferences(); settingsUnread = false; }
+                        catch (Exception ex)
+                        {   // the connection is watched all the same
+                            if (!settingsUnread) Log.Write("Cannot reload preferences: " + ex.Message);
+                            settingsUnread = true;
+                            if (restore) startup.Start();
+                            UpdateState(st, false); Watch();
+                            return;
+                        }
                         if (leftovers != leftoversShown) { leftoversShown = leftovers; RefreshVisuals(); }
                         if (swept > 0)
-                            icon.ShowBalloonTip(8000, "SouthTray", "Ended " + swept + " openvpn process" + (swept == 1 ? "" : "es") + " left behind without SouthTray's control." + (OpenVpn.Running || State.HasTunnel ? "" : " The VPN is not connected: traffic goes out directly."), ToolTipIcon.Warning);
+                            icon.ShowBalloonTip(8000, "SouthTray", "Ended " + swept + " openvpn process" + (swept == 1 ? "" : "es") + " left behind without SouthTray's control." + (OpenVpn.Running || State.HasTunnel ? "" : " The VPN is not connected: " + TrafficText + "."), ToolTipIcon.Warning);
                         Tick(st);
                         if (restore) Restore();
                     });
@@ -615,7 +858,8 @@ namespace SouthTray
         void Tick(NetState st)
         {
             bool ovpnRunning = OpenVpn.Running;
-            UpdateState(st, false); ConfirmBreak();
+            looked = true;
+            UpdateState(st, false); ConfirmBreak(); UpdateNotices();
             // openvpn ended by itself while it was wanted: connect again (at most every ten minutes, see Recover)
             if (ovpnWasRunning && !ovpnRunning && !OpenVpn.EndedOnPurpose && Preferences.RestoreOnStartup && Preferences.OpenVpnMode)
             {
@@ -625,6 +869,8 @@ namespace SouthTray
                 return;
             }
             ovpnWasRunning = ovpnRunning;
+            RepairNord();
+            if (Busy) return;
             // openvpn runs but has not been connected for a minute: it may hang in a reconnect (closing the TAP adapter).
             // Traffic passes directly then, so the traffic check does not notice; restart it.
             if (ovpnRunning && !st.OpenVpnTunnelUp && Preferences.RestoreOnStartup && Preferences.OpenVpnMode)
@@ -650,52 +896,62 @@ namespace SouthTray
             ThreadPool.QueueUserWorkItem(delegate { CheckApp(started); });
         }
 
-        // How the NordVPN app starts (see Nord.WindowedStart and Nord.AutostartOff): "start minimized" off while no app
-        // runs, so that the user's own start opens the window; and, while SouthTray starts with Windows, NordVPN's own
-        // start at sign-in off. The caller holds Nord.TakeAppControl. all: false checks only "start minimized"
+        // How the NordVPN app starts, see AppStart: its option "start minimized" as it was once the app SouthTray started is
+        // gone; and NordVPN's own start at sign-in off while SouthTray starts with Windows, else as it was.
+        // The caller holds Nord.TakeAppControl. all: false checks only "start minimized"
+        string appStartProblem = "";
         void KeepAppStart(bool all)
         {
-            try { if (Nord.WindowedStart()) Log.Write("NordVPN app: \"start minimized\" switched off, so that the app opens its window when started"); }
-            catch (Exception ex) { Log.Write("NordVPN app: \"start minimized\" not checked: " + ex.Message); }
+            string problem = "";
+            try { AppStart.GiveBackMinimized(); }
+            catch (Exception ex) { problem = "NordVPN app: \"start minimized\" not given back: " + ex.Message; }
+            if (problem.Length > 0 && problem != appStartProblem) Log.Write(problem);       // tried every 5 s: said once
+            appStartProblem = problem;
             if (!all) return;
-            try { if (Autostart.Enabled && Nord.AutostartOff()) Log.Write("NordVPN's own start at sign-in disabled (task \"" + Nord.AutostartTask + "\"): SouthTray restores Meshnet and the VPN at sign-in"); }
+            try
+            {
+                string text = Autostart.Enabled ? AppStart.TakeSignIn() : Autostart.AnyCopy ? "" : AppStart.GiveBackSignIn();
+                if (text.Length > 0) Log.Write(text);
+            }
             catch (Exception ex) { Log.Write("NordVPN's own start at sign-in not checked: " + ex.Message); }
         }
-        void KeepAppStartLocked()
+        void KeepAppStartLocked(int waitMs)
         {
-            if (!Nord.TakeAppControl(0)) return;                                // an action works on the app: next time
+            if (!Nord.TakeAppControl(waitMs)) return;                           // an action works on the app: next time
             try { KeepAppStart(true); }
             finally { Nord.ReleaseAppControl(); }
         }
+        // "Start with Windows" was ticked or unticked
+        public void AutostartChanged() { ThreadPool.QueueUserWorkItem(delegate { KeepAppStartLocked(10000); }); }
+        static void TakeOverAppStart()
+        {
+            if (!Nord.TakeAppControl(10000)) return;
+            try { AppStart.TakeOverFromLog(); }
+            finally { Nord.ReleaseAppControl(); }
+        }
 
-        // Ends the NordVPN app that runs without a window, if it is safe. Runs on a worker thread, and only while no action
-        // controls the app (Nord.TakeAppControl): an action started meanwhile waits until this check is done.
+        // Ends the NordVPN app that runs without a window, if it is safe (ConnectionCoordinator.CloseSettled, which also
+        // resets the connection if traffic stops with the app). Runs on a worker thread, and only while no action controls
+        // the app (Nord.TakeAppControl): an action started meanwhile waits until this check is done.
         void CheckApp(DateTime started)
         {
             bool owned = false;
             try
             {
                 owned = Nord.TakeAppControl(0);
-                if (!owned) return;                                             // an action works on the app: not now
-                bool win; DateTime st;
-                if (!Nord.AppRunning(out win, out st) || win || st != started) return;     // gone, opened, or started anew meanwhile
-                double age = (DateTime.Now - st).TotalSeconds;
-                string why = "";
-                bool? mesh = Nord.MeshSetting(); NetState now = Nord.GetState();
-                List<Nord.AppEvent> ev = Nord.AppStates(st.AddSeconds(-2));
-                Nord.AppEvent last = ev.Count > 0 ? ev[ev.Count - 1] : null;
-                if (mesh != null && mesh.Value != now.Mesh && age < 120) why = "Meshnet is still being set up";
-                else if (last != null && !Nord.IsSettled(last.State)) why = "it reports " + last.State;
-                else if (last != null && (DateTime.Now - last.When).TotalSeconds < 10) why = "its state changed a moment ago";
-                else if (last == null) why = "it reported no state that can be read";
-                else if (!Nord.ProbeTwice()) why = "no traffic passes";
-                if (why.Length > 0) { if (why != leftRunningWhy) { leftRunningWhy = why; Log.Write("NordVPN app left running: " + why); } return; }
+                if (!owned || !Preferences.CloseNordApp) return;                // an action works on the app: not now
+                string why;
+                Nord.AppProcess app = Nord.OnlyApp(out why);
+                if (app == null && !Nord.AppRunning()) return;
+                if (app != null && (app.Window || app.Started != started)) return;          // opened, or started anew meanwhile
+                bool connected = Nord.GetState().NordTunnelUp;
+                if (app != null) Coordinator.RefreshPeers();
+                ConnectionCoordinator.Close r = app == null ? ConnectionCoordinator.Close.LeftOpen : Coordinator.CloseSettled(app, true, out why);
+                if (r == ConnectionCoordinator.Close.LeftOpen) { if (why != leftRunningWhy) { leftRunningWhy = why; Log.Write("NordVPN app left running: " + why); } return; }
                 leftRunningWhy = "";
-                Coordinator.RefreshPeers();
-                if (!Preferences.CloseNordApp || !Nord.TryCloseSettled(st, last)) return;
-                Log.Write("NordVPN app ended: it was running without a window for " + Math.Round(age) + " s");
-                Thread.Sleep(4000);
-                if (!Nord.ProbeTwice()) { Log.Write("no traffic after the NordVPN app was ended"); Post(delegate { Recover("Traffic stopped after the NordVPN app was closed."); }); }
+                if (r == ConnectionCoordinator.Close.Closed) return;
+                string text = Coordinator.Result;
+                Post(delegate { LostAfterClose(text, r == ConnectionCoordinator.Close.Reset, connected); });
             }
             catch (Exception ex) { Log.Write("check of the NordVPN app failed: " + ex.Message); }
             finally
@@ -703,6 +959,20 @@ namespace SouthTray
                 if (owned) Nord.ReleaseAppControl();
                 Post(delegate { checking = false; });
             }
+        }
+
+        // The network was given back already (or not: then the text says what to do). Connecting again is a second question:
+        // only if the VPN was connected by choice. The app is not closed again within the hour, so this cannot go in circles.
+        void LostAfterClose(string text, bool reset, bool connected)
+        {
+            lastRecovery = DateTime.Now; nordLost = 0;
+            if (!reset || !connected || Busy || quitting || settingsUnread || !Preferences.RestoreOnStartup || Preferences.OpenVpnMode) { Message = text; Broken(text); RefreshVisuals(); return; }
+            Broken(text + " SouthTray connects again.");
+            RunConnecting("Reconnecting NordVPN ...", delegate
+            {
+                if (!Preferences.RestoreOnStartup || Preferences.OpenVpnMode) { Coordinator.Result = text; return; }
+                Coordinator.ConnectAny(Preferences.Last);
+            });
         }
 
         // While the tunnel is up, nobody else looks after it once the NordVPN app is gone: check that traffic passes.
@@ -744,44 +1014,85 @@ namespace SouthTray
 
         // Restarts the NordVPN service and sets the connection up again, once. At most every ten minutes by itself.
         DateTime refusedAfter = DateTime.MinValue;
-        void Recover(string why)
+        // gone: NordVPN's tunnel is not there any more. Nothing holds the traffic up then, so the service needs no restart.
+        void Recover(string why, bool gone = false)
         {
-            if (Busy) return;
+            if (Busy || quitting) return;
+            string blocked = settingsUnread ? "settings.txt cannot be read" : PendingUpdate.Blocks();
+            if (blocked.Length > 0)
+            {
+                if (blocked != recoveryBlocked) { recoveryBlocked = blocked; Broken(why + " SouthTray does not repair it by itself now: " + blocked + "."); }
+                return;
+            }
+            recoveryBlocked = "";
             if ((DateTime.Now - lastRecovery).TotalMinutes < 10)
             {   // said once for each recovery, not at every look
                 if (refusedAfter != lastRecovery) { refusedAfter = lastRecovery; Broken(why + " SouthTray tried to repair it less than 10 minutes ago and does not try again now: connect in its window."); }
                 return;
             }
             lastRecovery = DateTime.Now; fails = 0;
-            Target last = Preferences.Last;
+            // The repair may have to wait for another action, which may disconnect, switch the client or repair it: what is
+            // true is looked at again when its turn comes.
+            const string changed = "The automatic repair was not needed any more: the connection changed meanwhile.";
+            if (gone)
+            {
+                Broken(why + " SouthTray connects again.");
+                RunConnecting("Reconnecting NordVPN ...", delegate
+                {
+                    if (!Preferences.RestoreOnStartup) Coordinator.Result = "Automatic reconnect cancelled by disconnect.";
+                    else if (Preferences.OpenVpnMode || OpenVpn.Running || Nord.GetState().NordTunnelUp) Coordinator.Result = changed;
+                    else
+                    {
+                        try { Coordinator.ConnectAny(Preferences.Last); }
+                        catch (Exception ex) { throw new Exception(why + " Connecting again failed: " + ex.Message, ex); }
+                        Coordinator.Result = why + " " + Coordinator.Result;
+                    }
+                });
+                return;
+            }
             if (State.OpenVpnTunnelUp || OpenVpn.Running || (Preferences.OpenVpnMode && !State.NordTunnelUp))
             {   // OpenVPN: ending openvpn removes its routes; no service restart needed
                 Broken(why + " SouthTray connects again.");
                 RunConnecting("Reconnecting OpenVPN ...", delegate
                 {
-                    if (Preferences.RestoreOnStartup) Coordinator.RecoverOpenVpn(why);
-                    else Coordinator.Result = "Automatic reconnect cancelled by disconnect.";
+                    if (!Preferences.RestoreOnStartup) Coordinator.Result = "Automatic reconnect cancelled by disconnect.";
+                    else if (!Preferences.OpenVpnMode && !OpenVpn.Running) Coordinator.Result = changed;
+                    else if (OpenVpn.Connected && (OpenVpn.AppliedOnly ? OpenVpn.TunnelPasses() : Nord.Probe())) Coordinator.Result = changed;
+                    else Coordinator.RecoverOpenVpn(why);
                 });
                 return;
             }
-            Broken(why + " SouthTray resets it and connects again.");
+            Broken(why + " SouthTray resets it" + (Preferences.RestoreOnStartup ? " and connects again." : "."));
             RunConnecting("Reconnecting NordVPN ...", delegate
             {
-                if (!Preferences.RestoreOnStartup) { Coordinator.Result = "Automatic reconnect cancelled by disconnect."; return; }
+                // a reset gives the PC its network back; that does not depend on whether the VPN is wanted again
+                if (OpenVpn.Running || Nord.ProbeTwice()) { Coordinator.Result = changed; return; }
                 if (!Coordinator.RecoverNetwork(why)) return;
-                string reset = Coordinator.Result;
+                if (!Preferences.RestoreOnStartup || Preferences.OpenVpnMode) return;
+                string reset = Coordinator.Result; Target last = Preferences.Last;
                 // the app that Connect starts also brings Meshnet back, if its setting is on
                 try { Coordinator.Connect(last); Coordinator.Result = why + " The connection was reset and set up again (" + last.Label + ")."; Coordinator.ResetDone = false; }
                 catch (Exception ex) { Coordinator.Result = reset + " Connecting again failed: " + ex.Message; }
             });
         }
-        public void ManualReset()
+        string recoveryBlocked = "";
+        // What the reset button does right now: "openvpn" reconnects the OpenVPN client (needs no task), "nord" restarts
+        // NordVPN's service, "setup" sets up the task for that. The window shows the caption for it and passes it back.
+        public string ResetAction { get { return OpenVpn.Running && !State.NordTunnelUp ? "openvpn" : ResetReady ? "nord" : "setup"; } }
+        public void DoReset(string action)
         {
-            if (OpenVpn.Running && !State.NordTunnelUp)
-            {   // the OpenVPN client: ending openvpn removes its routes; NordVPN's service (and Meshnet) are left alone
-                RunConnecting("Reconnecting OpenVPN ...", delegate { Coordinator.RecoverOpenVpn("Reset requested."); });
-                return;
-            }
+            if (Busy) return;
+            if (action != ResetAction) { Message = "The connection changed just now: look at the button again."; RefreshVisuals(); return; }
+            if (action == "setup") SetupReset();
+            else if (action == "nord") ResetNord();
+            // ending openvpn removes its routes; NordVPN's service (and Meshnet) are left alone
+            else RunConnecting("Reconnecting OpenVPN ...", delegate { Coordinator.RecoverOpenVpn("Reset requested."); });
+        }
+        // NordVPN's service, whatever client connects: also clears its leftover pipe connections
+        public void ResetNord()
+        {
+            // asked for to get the network back: nothing is held back after it
+            if (!Busy && !quitting) { blockReleased = true; nordLost = 0; }
             Run("Resetting the NordVPN connection ...", delegate
             {
                 bool back = Coordinator.RecoverNetwork("Reset requested.");
@@ -797,7 +1108,7 @@ namespace SouthTray
         // (since 1.8 every request needs a helper of this SouthTray's level: ids, results, NordVPN's settings at known keys)
         public bool HelperCan()
         {
-            try { return ExtrasTask.TakesWishes && ResetSetup.HelperLevel() >= AppInfo.HelperLevel; }
+            try { return ExtrasTask.TakesWishes; }
             catch { return false; }
         }
 
@@ -826,7 +1137,7 @@ namespace SouthTray
             Run("Setting up SouthTray's helper ...", delegate
             {
                 string sid = System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
-                string problem = ResetSetup.Request(withReset ? "--setup-reset " + sid + " --with-extras" : "--setup-extras " + sid);
+                string problem = ResetSetup.Request((withReset ? "--setup-reset " + sid + " --with-extras" : "--setup-extras " + sid) + WithBlock);
                 bool ready; string outdated, conflict;
                 ResetSetup.Check(out ready, out outdated, out conflict);
                 Post(delegate { ResetReady = ready; ResetOutdated = outdated; ResetProblem = conflict; });
@@ -869,7 +1180,7 @@ namespace SouthTray
             bool withExtras = ExtrasTask.Ours || Preferences.KeepOff != Extra.None;
             Run(update ? "Updating the reset task ..." : "Setting up the reset task ...", delegate
             {
-                string problem = ResetSetup.Request("--setup-reset " + System.Security.Principal.WindowsIdentity.GetCurrent().User.Value + (withExtras ? " --with-extras" : ""));
+                string problem = ResetSetup.Request("--setup-reset " + System.Security.Principal.WindowsIdentity.GetCurrent().User.Value + (withExtras ? " --with-extras" : "") + WithBlock);
                 bool ready; string outdated, conflict;
                 ResetSetup.Check(out ready, out outdated, out conflict);
                 Post(delegate { ResetReady = ready; ResetOutdated = outdated; ResetProblem = conflict; });
@@ -883,11 +1194,11 @@ namespace SouthTray
         // ---- running an operation in the background
         public void Run(string what, Action work) { Run(what, work, false); }
         // an action that sets up a VPN connection: shown in a notification while the window is not open
-        void RunConnecting(string what, Action work) { if (Busy) return; connecting = what; Run(what, work, false); }
+        void RunConnecting(string what, Action work) { if (Busy) return; nordLost = 0; connecting = what; connectingWanted = Preferences.RestoreOnStartup; Run(what, work, false); }
         public void Run(string what, Action work, bool alwaysNotify)
         {
-            if (Busy) return;
-            InvalidateChecks();
+            if (Busy || quitting) return;
+            InvalidateChecks(false); lostAt = DateTime.MinValue;
             Busy = true; BusyText = what; Message = ""; RefreshVisuals();
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -895,11 +1206,11 @@ namespace SouthTray
                 bool owned = false;
                 try
                 {
-                    Coordinator.Result = ""; Coordinator.ResetDone = false;
                     // one action at a time on the NordVPN app: wait for the tray's app check or a "--do" process to finish
                     owned = Nord.TakeAppControl(0);
                     if (!owned) { Coordinator.Progress("Waiting for another SouthTray action to finish ..."); owned = Nord.TakeAppControl(10 * 60000); }
                     if (!owned) throw new Exception("Another SouthTray action has been running for 10 minutes. Try again later.");
+                    Coordinator.Result = ""; Coordinator.ResetDone = Coordinator.OnlyLeft = false;
                     Preferences.RefreshPreferences();
                     OpenVpn.Attach(Preferences);
                     Coordinator.Progress(what);
@@ -912,14 +1223,17 @@ namespace SouthTray
                 Post(delegate
                 {
                     Busy = false; BusyText = ""; Message = error ?? Coordinator.Result;
+                    Preferences.Trying = "";                            // taken over by the action, or dropped with it
+                    if (exitAfter) { exitAfter = false; if (error == null) { Leave(); return; } }
                     ResetMessage = Coordinator.ResetDone ? Message : "";
                     MeshSetting = mesh;
                     lastProbe = DateTime.MinValue;                      // check the traffic right away
                     if (panel != null && panel.Visible) panel.ReadEnvironment();
                     bool connects = connecting.Length > 0, seen = PanelOpen;
+                    if (connects && error == null) Unhealthy = false;   // connecting includes a check that traffic passes
                     actionEnded = true; try { UpdateState(st, true); } finally { actionEnded = false; lostAt = DateTime.MinValue; }
                     if (connects) ConnectingDone(what, error, seen);
-                    else if ((error != null || alwaysNotify) && Message.Length > 0 && (panel == null || !panel.Visible)) icon.ShowBalloonTip(8000, "SouthTray", MessageNow(), ToolTipIcon.Warning);
+                    else if ((error != null || alwaysNotify && !Coordinator.OnlyLeft) && Message.Length > 0 && (panel == null || !panel.Visible)) icon.ShowBalloonTip(8000, "SouthTray", MessageNow(), ToolTipIcon.Warning);
                     if (bypassPending) ApplyBypass();
                     if (!Busy) Maintain(true, false);
                 });
@@ -938,7 +1252,11 @@ namespace SouthTray
         {
             if (Busy) return;
             bool ovpnUp = OpenVpn.Running, nordUp = State.NordTunnelUp;
-            if (!ovpnUp && !nordUp) return;
+            if (!ovpnUp && !nordUp)
+            {   // disconnected meanwhile: the client chosen is the one for the next connection
+                if (Preferences.Trying.Length > 0) { Preferences.Client = Preferences.Trying; Preferences.Trying = ""; Preferences.Save(); }
+                return;
+            }
             bool ovpnMode = Preferences.OpenVpnMode;
             bool wrongClient = ovpnMode ? !ovpnUp : ovpnUp;
             bool otherPlace = t.ToString() != Preferences.Last.ToString();
@@ -947,7 +1265,7 @@ namespace SouthTray
             bool nordProtocol = !ovpnMode && NordExtras.ProtocolPending(Preferences.NordProtocol);
             bool canSetProtocol = nordProtocol && HelperCan();
             if (!wrongClient && !otherPlace && !ovpnProtocol && !(nordProtocol && canSetProtocol)) return;
-            Log.Write("switching the connection: " + (wrongClient ? "client " + Preferences.Client + " " : "") + (otherPlace ? "location " + t.Label + " " : "") +
+            Log.Write("switching the connection: " + (wrongClient ? "client " + (ovpnMode ? "openvpn" : "nordvpn") + " " : "") + (otherPlace ? "location " + t.Label + " " : "") +
                       (ovpnProtocol ? "OpenVPN " + (Preferences.OpenVpnTcp ? "TCP " : "UDP ") : "") + (nordProtocol ? "protocol " + NordExtras.ProtocolName(Preferences.NordProtocol) + (canSetProtocol ? "" : " (not yet: the helper is older than the protocol choice)") : ""));
             if (ovpnMode || !nordProtocol || !canSetProtocol) { ConnectTo(t); return; }
             RunConnecting("Switching to " + t.Label + " with " + NordExtras.ProtocolName(Preferences.NordProtocol) + " ...", delegate
@@ -960,9 +1278,9 @@ namespace SouthTray
         {
             if (Busy) return;
             if (Preferences.OpenVpnMode)
-            {   // what OpenVPN needs first: the program, and the service credentials
-                if (OpenVpn.Credentials(Preferences)[0].Length == 0 && !EditCredentials()) return;
-                if (!OpenVpn.Installed) { InstallOpenVpn(t); return; }
+            {   // what OpenVPN needs first: the program, and the service credentials. Not given: the client stays the one from before
+                if (OpenVpn.Credentials(Preferences)[0].Length == 0 && !EditCredentials()) { Preferences.Trying = ""; RefreshVisuals(); return; }
+                if (!OpenVpn.Installed) { InstallOpenVpn(t); if (!Busy) { Preferences.Trying = ""; RefreshVisuals(); } return; }
             }
             RunConnecting("Connecting to " + t.Label + (Preferences.OpenVpnMode ? " with OpenVPN" : "") + " ...", delegate { Coordinator.ConnectAny(t); });
         }
@@ -1158,6 +1476,11 @@ namespace SouthTray
             panel.RefreshView(); Application.DoEvents();
             File.AppendAllText(file + ".sizes.txt", "not connected (openvpn, tcp): " + panel.Size + Environment.NewLine);
             using (Bitmap bmp = new Bitmap(panel.Width, panel.Height)) { panel.DrawToBitmap(bmp, new Rectangle(0, 0, panel.Width, panel.Height)); bmp.Save(Path.Combine(Path.GetDirectoryName(file), Path.GetFileNameWithoutExtension(file) + "-off.png"), System.Drawing.Imaging.ImageFormat.Png); }
+            // the same with the traffic blocked, and with the block wanted but not possible
+            Preferences.BlockInterrupted = testBlock = true; panel.RefreshView(); Application.DoEvents();
+            File.AppendAllText(file + ".sizes.txt", "blocked: " + panel.Size + Environment.NewLine);
+            using (Bitmap bmp = new Bitmap(panel.Width, panel.Height)) { panel.DrawToBitmap(bmp, new Rectangle(0, 0, panel.Width, panel.Height)); bmp.Save(Path.Combine(Path.GetDirectoryName(file), Path.GetFileNameWithoutExtension(file) + "-blocked.png"), System.Drawing.Imaging.ImageFormat.Png); }
+            testBlock = false;
             // only the ticked networks through the tunnel: connected, and with openvpn processes left behind
             bool onlyWas = Preferences.OnlyListed, pollWas = polling; int leftWas = OpenVpn.LeftoverCount;
             polling = true;                                  // no status update in between
@@ -1191,6 +1514,53 @@ namespace SouthTray
             panel.Close(); icon.Visible = false;
         }
 
+        // for "--notice-test": the warnings, with made-up states; nothing is saved or connected. Returns what went wrong
+        bool TestNotices;
+        public string NoticeTest(string folder)
+        {
+            LookOnly(); TestNotices = true;
+            List<string> wrong = new List<string>();
+            NetState none = new NetState(), up = new NetState { OpenVpnTunnelUp = true, OpenVpnState = "CONNECTED", Route = RouteStatus.Tunnel };
+            Action<string, string> expect = delegate(string label, string start)
+            {
+                UpdateNotices(); Application.DoEvents();
+                string now = progress == null ? "" : progress.ShownText;
+                if (start.Length == 0 ? now.Length > 0 : !now.StartsWith(start, StringComparison.Ordinal) || progress.Kind != NoticeKind.Warning) wrong.Add(label + ": [" + now + "]");
+            };
+            Action later = delegate { UpdateNotices(); if (missingSince != DateTime.MinValue) missingSince = missingSince.AddSeconds(-10); };
+            Message = ""; Busy = false; State = none; looked = false; Preferences.RestoreOnStartup = true;
+            expect("before the first look", "");
+            looked = true; expect("after the start", "VPN not connected yet");
+            State = up; expect("openvpn found", "");
+            State = none; Busy = true; connecting = "Restoring ..."; connectingWanted = true; expect("while restoring", "Restoring ...\n" + UntilConnected);
+            Busy = false; connecting = ""; restorePending = false; State = up; expect("restored", "");
+            State = none; expect("just gone", ""); later(); expect("still gone", "VPN not connected\n");
+            missingSeen = true; expect("seen by the user", "");
+            State = up; expect("back", ""); State = none; later(); expect("gone again", "VPN not connected\n");
+            lostAt = DateTime.Now; expect("break not confirmed", ""); lostAt = DateTime.MinValue;
+            // NordVPN's tunnel goes in two steps: the second one must not hide the break
+            WatchForBreak(new NetState { NordTunnelUp = true }, none); InvalidateChecks(false);
+            if (lostAt == DateTime.MinValue || nordLost != 1) wrong.Add("a break of NordVPN's tunnel was forgotten");
+            WatchForBreak(none, new NetState { NordTunnelUp = true }); if (lostAt != DateTime.MinValue || nordLost != 0) wrong.Add("NordVPN's tunnel is back, the break is not over");
+            WatchForBreak(up, none); if (nordLost != 0) wrong.Add("OpenVPN's break taken for NordVPN's"); lostAt = DateTime.MinValue;
+            alertText = "test"; alertOpen = true; expect("an alert says it", ""); alertText = ""; alertOpen = false; alert.Vanish();
+            Preferences.RestoreOnStartup = false; expect("disconnected by choice", "");
+            Preferences.RestoreOnStartup = true; State = new NetState { NordTunnelUp = true, Changing = true }; later(); expect("NordVPN still connecting", "VPN not connected yet\nNordVPN");
+            // the same with the block on: the text says so, and the button is there
+            State = none; missingSeen = true; testBlock = true; expect("blocked, also once seen", "VPN not connected\nTraffic is blocked");
+            if (progress.ShownButton != AllowCaption) wrong.Add("no button to allow traffic");
+            alertText = "test"; alertOpen = true; UpdateNotices(); if (alert.ShownButton != AllowCaption) wrong.Add("no button on the alert"); alertText = ""; alertOpen = false; alert.Vanish();
+            State = none; blockReleased = true; UpdateNotices(); if (progress.ShownButton.Length > 0) wrong.Add("the button stays after the click"); blockReleased = false;
+            State = up; expect("connected with the block on", ""); testBlock = false;
+            using (Bitmap b = Notice.Picture(MissingText(true, none, false, true), NoticeKind.Warning, 2, AllowCaption)) b.Save(Path.Combine(folder, "notice-blocked.png"), System.Drawing.Imaging.ImageFormat.Png);
+            using (Bitmap b = Notice.Picture("12:34  VPN connection interrupted\nOpenVPN lost its connection and sets it up again. Until then traffic is blocked.", NoticeKind.Problem, 2, AllowCaption)) b.Save(Path.Combine(folder, "notice-blocked-alert.png"), System.Drawing.Imaging.ImageFormat.Png);
+            string[] texts = { MissingText(true, none, true), MissingText(true, none, false), "Restoring the VPN connection ...\n" + UntilConnected, "Connecting to Austria with OpenVPN ..." };
+            for (int i = 0; i < texts.Length; i++) using (Bitmap b = Notice.Picture(texts[i], i < 3 ? NoticeKind.Warning : NoticeKind.Wait, 2)) b.Save(Path.Combine(folder, "notice-" + i + ".png"), System.Drawing.Imaging.ImageFormat.Png);
+            if (progress != null) progress.Vanish();
+            icon.Visible = false;
+            return string.Join("; ", wrong.ToArray());
+        }
+
         // for "--idle-test": opens the window, ignores other windows taking the focus, and logs when it closes by itself
         public void IdleTest()
         {
@@ -1208,23 +1578,39 @@ namespace SouthTray
 #endif
 
         // "Exit": a connection with OpenVPN needs SouthTray (openvpn asks it for the credentials at every new connection)
+        bool quitting;                          // the question below is open: nothing new is started behind it
+        bool exitAfter;                         // exit when the running action (the disconnect) has succeeded
         public void Quit()
         {
-            if (Busy) { Message = "Wait for the current action to finish before exiting."; RefreshVisuals(); return; }
+            if (quitting) return;
+            if (Busy || Coordinator.Closing) { Message = "Wait for the current action to finish before exiting."; RefreshVisuals(); return; }
             if (OpenVpn.Running)
             {
+                quitting = true;
                 if (panel != null) panel.DialogOpen = true;
                 DialogResult a;
                 try
                 {
-                    a = MessageBox.Show(panel != null && panel.Visible ? panel : null, "OpenVPN is still running. Disconnect it before SouthTray exits?\n\nYes: disconnect, then exit.\nNo: exit; openvpn keeps running, and SouthTray takes it over when it starts again. If the connection breaks meanwhile, it is not set up again.",
+                    a = MessageBox.Show(panel != null && panel.Visible ? panel : null, "OpenVPN is still running. Disconnect it before SouthTray exits?\n\nYes: disconnect, then exit.\nNo: exit; openvpn keeps running, and SouthTray takes it over when it starts again. If the connection breaks meanwhile, it is not set up again" + (Preferences.BlockInterrupted ? ", and traffic is not blocked" : "") + ".",
                                         "SouthTray", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
                 }
-                finally { if (panel != null) panel.DialogOpen = false; }
+                finally { quitting = false; if (panel != null) panel.DialogOpen = false; }
                 if (a == DialogResult.Cancel) return;
-                if (a == DialogResult.Yes) actionEnded = true;             // meant: no notification about it
-                if (a == DialogResult.Yes && !OpenVpn.Stop()) { actionEnded = false; Message = "openvpn could not be ended, so SouthTray stays."; RefreshVisuals(); return; }
+                if (a == DialogResult.Yes)
+                {   // like "Disconnect": the choice is taken back first, so that the next start does not connect again
+                    exitAfter = true;
+                    Run("Disconnecting before SouthTray exits ...", delegate { Coordinator.ForgetConnection(); if (OpenVpn.Running) Coordinator.DisconnectOpenVpn(); });
+                    return;
+                }
+                if (Coordinator.Closing) { Message = "Wait for the current action to finish before exiting."; RefreshVisuals(); return; }
             }
+            Leave();
+        }
+        bool leaving;
+        void Leave()
+        {
+            leaving = quitting = true;
+            block.Stop(8000);
             if (progress != null) progress.Vanish();
             if (alert != null) alert.Vanish();
             icon.Visible = false; Log.Write("exit"); ExitThread();

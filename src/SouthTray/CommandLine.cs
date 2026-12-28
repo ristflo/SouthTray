@@ -15,7 +15,7 @@ namespace SouthTray
                 case "connect": case "ovpn-connect": case "ovpn-config":
                     return parts.Length == 1 || (parts.Length == 2 && parts[1] == "quick") ||
                            (parts.Length == 3 && parts[1] == "group" && parts[2].Trim().Length > 0);
-                case "disconnect": case "ovpn-disconnect": case "reset":
+                case "disconnect": case "ovpn-disconnect": case "reset": case "give-back":
 #if TESTHOOKS
                 case "cancel-test": case "start-app": case "ovpn-authtest":
 #endif

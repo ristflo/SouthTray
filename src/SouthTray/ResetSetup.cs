@@ -38,14 +38,19 @@ namespace SouthTray
             exitCode = -1;
             try
             {
-                string helper = Helper(arguments.StartsWith("--remove-reset"));
+                bool removing = arguments.StartsWith("--remove-reset", StringComparison.Ordinal);
+                string helper = Helper(removing);
                 if (helper.Length == 0) return ResetPaths.AdminName + " is missing next to " + Paths.Self + " (it belongs to SouthTray: copy both files)";
-                string why;
-                if (!ResetPaths.SamePath(helper, ResetPaths.InstalledHelper) && !Authenticode.SamePublisher(Paths.Self, helper, out why))
+                string why = "";
+                bool installed = ResetPaths.SamePath(helper, ResetPaths.InstalledHelper);
+                if (!Authenticode.SamePublisher(Paths.Self, helper, out why, installed))
                 {
                     Log.Write("helper NOT started with administrator rights: " + why);
-                    return ResetPaths.AdminName + " next to SouthTray is not the one of this SouthTray (" + why + ") - not started";
+                    return helper + " is not the one of this SouthTray (" + why + ") - not started";
                 }
+                // an older one would remove the tasks the old way: ending the NordVPN app, and with less care for the settings
+                if (installed && HelperFile.Level(helper) < AppInfo.SafeLevel)
+                    return "the installed helper is of an older version. Put " + ResetPaths.AdminName + " of this SouthTray next to " + Paths.Self + " and try again";
                 ProcessStartInfo si = new ProcessStartInfo(helper, arguments);
                 si.UseShellExecute = true; si.Verb = "runas";
                 using (Process p = Process.Start(si))
@@ -77,21 +82,23 @@ namespace SouthTray
                 if (kind == ResetKind.Foreign) problem = "A scheduled task \"" + ResetPaths.TaskPath + "\" exists that SouthTray did not set up (it runs " + (info.Command.Length > 0 ? Path.GetFileName(info.Command) : "something else") + ")";
                 else if (kind == ResetKind.Inaccessible) problem = "The scheduled task \"" + ResetPaths.TaskPath + "\" cannot be read (" + info.Problem + ")";
                 CheckedOurs = kind == ResetKind.Admin || kind == ResetKind.LegacyCopy || kind == ResetKind.LegacyScript;
-                ready = kind == ResetKind.Admin && ResetTask.TakesId(info) && info.ReadyForCurrentUser();
+                ready = ResetTask.Usable(info);
                 if (kind == ResetKind.LegacyCopy) outdated = "it runs NordTray-reset.exe, a copy of an older version";
                 else if (kind == ResetKind.LegacyScript) outdated = "it runs Reset-NordVpnService.ps1 (set up by an older installer)";
                 else if (kind == ResetKind.Admin)
                 {
                     string v = "";
                     try { v = FileVersionInfo.GetVersionInfo(ResetTask.OldIn(info) ? OldNames.AdminExe : ResetPaths.AdminExe).FileVersion ?? ""; } catch { }
-                    if (v.Length == 0) ready = false;
+                    if (v.Length == 0) { ready = false; outdated = "its helper is missing"; }
                     else if (!info.ReadyForCurrentUser())
                     {
                         ready = false;
-                        outdated = "the task requires this Windows account and highest available privileges";
+                        outdated = "it has to be enabled, for this Windows account, with its highest privileges";
                     }
                     else if (ResetTask.OldIn(info)) outdated = "it was set up by NordTray, as SouthTray was called before";
                     else if (!ResetTask.TakesId(info)) outdated = "it was set up by an older version";
+                    else if (!info.SafeHelper) outdated = "its helper is of an older version (" + v + "), which SouthTray does not use any more";
+                    else if (HelperFile.Level(info.Command) < AppInfo.HelperLevel) outdated = "its helper is older than this SouthTray";
                 }
             }
             catch (Exception ex)
@@ -101,48 +108,9 @@ namespace SouthTray
             }
         }
 
-        // What the installed helper can do (AppInfo.HelperLevel): since 1.8 its product version says so ("helper-level 5").
-        // Helpers of 1.7 carry no level; there the patterns their wishes are checked with are in the file as text: "ana"
-        // (level 1, extras with analytics), "vp=" (2, the protocol), the tunnel check's log text (3). Read again only when
-        // the file changes.
-        static DateTime helperTime; static long helperLength = -1; static int helperLevel;
-        public static int HelperLevel()
-        {
-            try
-            {
-                FileInfo fi = new FileInfo(ResetPaths.InstalledHelper);
-                if (!fi.Exists) return 0;
-                lock (typeof(ResetSetup))
-                {
-                    if (fi.LastWriteTimeUtc == helperTime && fi.Length == helperLength) return helperLevel;
-                    int level = 0;
-                    Match m = Regex.Match(FileVersionInfo.GetVersionInfo(fi.FullName).ProductVersion ?? "", "helper-level (\\d+)");
-                    if (m.Success) level = int.Parse(m.Groups[1].Value);
-                    else
-                    {
-                        byte[] bytes = File.ReadAllBytes(fi.FullName);
-                        level = Has(bytes, "tunnel check: NordLynx and OpenVPN adapters") ? 3 : Has(bytes, ",vp=(a|nl|ou|ot)") ? 2 : Has(bytes, "|ana)=[01]") ? 1 : 0;
-                    }
-                    helperTime = fi.LastWriteTimeUtc; helperLength = fi.Length; helperLevel = level;
-                    return level;
-                }
-            }
-            catch { return 0; }
-        }
-        static bool Has(byte[] bytes, string token)
-        {
-            byte[] t = Encoding.Unicode.GetBytes(token);
-            for (int i = 0; i + t.Length <= bytes.Length; i++)
-            {
-                int k = 0;
-                while (k < t.Length && bytes[i + k] == t[k]) k++;
-                if (k == t.Length) return true;
-            }
-            return false;
-        }
         public static string HelperText()
         {
-            int l = HelperLevel();
+            int l = HelperFile.Level(ResetPaths.InstalledHelper);
             if (!File.Exists(ResetPaths.InstalledHelper)) return "not installed";
             string v = ""; try { v = FileVersionInfo.GetVersionInfo(ResetPaths.InstalledHelper).FileVersion ?? ""; } catch { }
             return v + ", level " + l + (l >= AppInfo.HelperLevel ? "" : " (older than this SouthTray: set up again with the next extras change)");
@@ -167,19 +135,54 @@ namespace SouthTray
             catch { return false; }
         }
 
-        // --uninstall, normal rights: ends the tray, removes its autostart entry and (with administrator rights) the task.
-        public static int Uninstall()
+        // --uninstall, normal rights: ends the tray, removes its autostart entry and (with administrator rights) the tasks.
+        // all (--uninstall --all): the tasks also when somebody else may use them
+        public static int Uninstall(bool all)
         {
             if (!Nord.TakeAppControl(0))
             {
                 MessageBox.Show("A SouthTray action is running. Let it finish before uninstalling.", "SouthTray");
                 return 1;
             }
-            try { return RemoveWhileIdle(); }
+            try { return RemoveWhileIdle(all); }
             finally { Nord.ReleaseAppControl(); }
         }
 
-        static int RemoveWhileIdle()
+        // Who else may use the tasks and their helper, which all copies on the PC share: another copy of SouthTray (running,
+        // starting with Windows, or in one of the two places the install scripts use), or another account the tasks were set
+        // up for. What cannot be looked at counts too. A portable copy that does not run is not found.
+        // running: the files of the other SouthTray processes, "" when not known. Install-SouthTray.ps1 (Get-SharedWith)
+        // has the same rules.
+        internal static List<string> SharedWith(string self, string sid, IEnumerable<string> running, IEnumerable<string> places, TaskInfo reset, TaskInfo extras, TaskInfo block = null)
+        {
+            List<string> found = new List<string>();
+            foreach (string r in running) Add(found, r.Length > 0 ? r : "a running SouthTray whose file cannot be seen");
+            foreach (string p in places) if (p.Length > 0 && !ResetPaths.SamePath(p, self) && File.Exists(p)) Add(found, p);
+            ResetKind kind = ResetTask.KindOf(reset);
+            if (kind == ResetKind.Inaccessible || extras.Lookup == TaskLookup.Inaccessible || (extras.Lookup == TaskLookup.Found && !extras.Parsed)) Add(found, "a scheduled task that cannot be read");
+            if ((kind == ResetKind.Admin || kind == ResetKind.LegacyCopy || kind == ResetKind.LegacyScript) && !reset.For(sid)) Add(found, "the Windows account " + reset.UserId);
+            if (extras.Lookup == TaskLookup.Found && ExtrasTask.OursIn(extras) && !extras.For(sid)) Add(found, "the Windows account " + extras.UserId);
+            if (block != null && (block.Lookup == TaskLookup.Inaccessible || (block.Lookup == TaskLookup.Found && !block.Parsed))) Add(found, "a scheduled task that cannot be read");
+            if (block != null && BlockTask.OursIn(block) && !block.For(sid)) Add(found, "the Windows account " + block.UserId);
+            return found;
+        }
+        static void Add(List<string> list, string text) { if (!list.Exists(delegate(string s) { return s.Equals(text, StringComparison.OrdinalIgnoreCase); })) list.Add(text); }
+        static List<string> SharedNow(TaskInfo reset, TaskInfo extras)
+        {
+            List<string> running = new List<string>();
+            int me = Process.GetCurrentProcess().Id;
+            foreach (Process p in Process.GetProcessesByName("SouthTray"))
+            {
+                try { if (p.Id != me) running.Add(p.MainModule.FileName); }
+                catch { running.Add(""); }
+                finally { p.Dispose(); }
+            }
+            string[] places = { Autostart.Entry, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "SouthTray\\SouthTray.exe"), Path.Combine(Paths.DevInstallDirectory, "SouthTray.exe") };
+            using (System.Security.Principal.WindowsIdentity id = System.Security.Principal.WindowsIdentity.GetCurrent())
+                return SharedWith(Paths.Self, id.User.Value, running, places, reset, extras, BlockTask.Info);
+        }
+
+        static int RemoveWhileIdle(bool all)
         {
             if (OpenVpn.SavedSessionStatus() != "ended")
             {
@@ -211,19 +214,29 @@ namespace SouthTray
                 }
             }
             catch (Exception ex) { complete = false; done.Add("autostart entry not removed: " + ex.Message); }
-            ResetKind kind = ResetTask.Kind;
-            if (kind == ResetKind.Inaccessible || ExtrasTask.Info.Lookup != TaskLookup.Missing || File.Exists(NordExtras.StateFile) ||
+            // how the NordVPN app starts: that is the account's, so it is given back here
+            AppStart.TakeOverFromLog();
+            if (!AppStart.GiveBackAll(done)) complete = false;
+            TaskInfo reset = ResetTask.Info, extras = ExtrasTask.Info;
+            ResetKind kind = ResetTask.KindOf(reset);
+            // also when only a record of what SouthTray changed is left: it is given back before the helper goes
+            if (kind == ResetKind.Inaccessible || extras.Lookup != TaskLookup.Missing || ExtrasTask.OldThere || BlockTask.Info.Lookup != TaskLookup.Missing ||
+                File.Exists(NordExtras.StateFile) || File.Exists(OldNames.StateFile) || File.Exists(NordExtras.ProfileJournal.FilePath) ||
                 kind == ResetKind.Admin || kind == ResetKind.LegacyCopy || kind == ResetKind.LegacyScript || File.Exists(ResetPaths.InstalledHelper) || File.Exists(ResetPaths.LegacyExe))
             {
+                List<string> others = all ? new List<string>() : SharedNow(reset, extras);
                 int code;
-                string problem = Request("--remove-reset", 300000, out code);
+                string problem = others.Count > 0 ? "" : Request("--remove-reset", 300000, out code);
                 if (problem.Length > 0)
                 {
+                    foreach (string text in done) Log.Write("--uninstall: " + text);
                     MessageBox.Show("Removal incomplete. Keep the files and try again with the VPN disconnected. " + problem,
                         "SouthTray", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return 1;
                 }
-                done.Add("SouthTray tasks removed and NordVPN settings returned.");
+                done.Add(others.Count == 0 ? "SouthTray tasks removed and NordVPN settings returned." :
+                    "Only this copy is removed. The tasks, their helper and what it keeps changed in NordVPN stay, because they may still be used by:\n   " + string.Join("\n   ", others.ToArray()) +
+                    "\nRemoving the last copy removes them. To remove them now: SouthTray.exe --uninstall --all");
             }
             if (!complete)
             {
@@ -231,28 +244,38 @@ namespace SouthTray
                 return 1;
             }
             done.Add("OpenVPN, if SouthTray installed it, stays installed: remove it in Settings > Apps if you no longer need it.");
-            if (Paths.Portable) done.Add(LeftOver());
+            if (Paths.Portable) done.Add(LeftOver(Paths.DataDirectory));
             else done.Add("Install-SouthTrayDev.ps1 -Uninstall removes the installed copy.");
             MessageBox.Show(string.Join("\n", done.ToArray()), "SouthTray", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return 0;
         }
-        // SouthTray's own files in its folder: if nothing else is there, the folder can go; otherwise only these files
-        static string LeftOver()
+        // SouthTray's own files in its folder: if nothing else is there, the folder can go; otherwise only these files. A
+        // folder that could not be looked at whole is never called SouthTray's.
+        const string OwnFiles = "^((Nord|South)Tray\\.exe|(Nord|South)Tray-admin\\.exe|settings\\.txt(\\.new)?|bypass-networks\\.txt(\\.[0-9a-f]{32})?(\\.new|\\.bak)?|bypass-networks-default\\.txt|route-choice\\.pending|(Nord|South)Tray\\.log(\\.new)?|nordvpn-load-.*\\.txt|README\\.txt|LICENSE\\.txt|(Nord|South)Tray-codesign\\.cer|(Nord|South)Tray\\.cat|(nord|south)tray-dump.*\\.txt)$";
+        const string OwnOpenVpnFiles = "^(owner\\.id|session\\.dat|southtray-[0-9a-f]{32}\\.ovpn|(southtray|nordtray|next|preview)\\.ovpn|openvpn\\.log|openvpn-failed-restart\\.log|debug)(\\.new)?$";
+        internal static string LeftOver(string folder)
         {
             List<string> mine = new List<string>(), other = new List<string>();
             try
             {
-                foreach (string f in Directory.GetFiles(Paths.DataDirectory))
+                Sort(folder, "", OwnFiles, mine, other);
+                foreach (string d in Directory.GetDirectories(folder))
                 {
-                    string n = Path.GetFileName(f);
-                    bool own = Regex.IsMatch(n, "^((Nord|South)Tray\\.exe|(Nord|South)Tray-admin\\.exe|settings\\.txt(\\.new)?|bypass-networks\\.txt(\\.new)?|bypass-networks-default\\.txt|(Nord|South)Tray\\.log.*|nordvpn-load-.*\\.txt|README\\.txt|LICENSE\\.txt|(Nord|South)Tray-codesign\\.cer|(Nord|South)Tray\\.cat|(nord|south)tray-dump.*\\.txt)$", RegexOptions.IgnoreCase);
-                    (own ? mine : other).Add(n);
+                    string n = Path.GetFileName(d);
+                    // a link leads somewhere else: not SouthTray's
+                    if (!n.Equals("openvpn", StringComparison.OrdinalIgnoreCase) || (File.GetAttributes(d) & FileAttributes.ReparsePoint) != 0) { other.Add(n + "\\"); continue; }
+                    Sort(d, n + "\\", OwnOpenVpnFiles, mine, other);
+                    foreach (string below in Directory.GetDirectories(d)) other.Add(n + "\\" + Path.GetFileName(below) + "\\");
                 }
-                foreach (string d in Directory.GetDirectories(Paths.DataDirectory)) (Path.GetFileName(d).Equals("openvpn", StringComparison.OrdinalIgnoreCase) ? mine : other).Add(Path.GetFileName(d) + "\\");
             }
-            catch { }
-            if (other.Count == 0) return "SouthTray's settings and log are in " + Paths.DataDirectory + ": nothing else is in that folder, delete it to remove the rest.";
-            return "SouthTray's files in " + Paths.DataDirectory + " (the folder holds other files too - keep those): " + string.Join(", ", mine.ToArray()) + ".";
+            catch (Exception ex) { return "SouthTray's settings and log are in " + folder + ". The folder could not be looked at completely (" + ex.Message + "): look at what it holds before you delete anything."; }
+            if (other.Count == 0) return "SouthTray's settings and log are in " + folder + ": nothing else is in that folder, delete it to remove the rest.";
+            return "SouthTray's files in " + folder + " (the folder holds other files too - keep those): " + string.Join(", ", mine.ToArray()) + ".";
+        }
+        static void Sort(string folder, string prefix, string own, List<string> mine, List<string> other)
+        {
+            foreach (string f in Directory.GetFiles(folder))
+                (Regex.IsMatch(Path.GetFileName(f), own, RegexOptions.IgnoreCase) && (File.GetAttributes(f) & FileAttributes.ReparsePoint) == 0 ? mine : other).Add(prefix + Path.GetFileName(f));
         }
     }
 }

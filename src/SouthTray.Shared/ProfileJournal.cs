@@ -20,9 +20,10 @@ namespace SouthTray
 
             readonly Dictionary<string, Entry> entries = new Dictionary<string, Entry>();
             readonly Dictionary<string, string> restoring = new Dictionary<string, string>();
+            readonly HashSet<string> touched = new HashSet<string>();        // what this change writes: only that is verified after it
             readonly List<string> problems = new List<string>();
             readonly string[] previous;
-            static string FileName { get { return Path.Combine(ResetPaths.Dir, "southtray-profiles-v1.txt"); } }
+            internal static string FilePath { get { return Path.Combine(ResetPaths.Dir, "southtray-profiles-v1.txt"); } }
             static string Encode(string literal) { return Convert.ToBase64String(Encoding.UTF8.GetBytes(literal)); }
             static string Decode(string text) { return new UTF8Encoding(false, true).GetString(Convert.FromBase64String(text)); }
             static bool IsProtocol(string path)
@@ -37,7 +38,7 @@ namespace SouthTray
             }
             public ProfileJournal()
             {
-                try { previous = File.ReadAllLines(FileName); }
+                try { previous = File.ReadAllLines(FilePath); }
                 catch (FileNotFoundException) { return; }
                 catch (DirectoryNotFoundException) { return; }
                 foreach (string line in previous)
@@ -45,7 +46,7 @@ namespace SouthTray
                     string[] fields = line.Split('|');
                     if (fields.Length != 4 || !Regex.IsMatch(fields[0], @"^[0-9a-f]{8}\.json(\.bak)?$") ||
                         (!IsProtocol(fields[1]) && !IsSwitch(fields[1], Extra.All)))
-                        throw new InvalidDataException("Invalid profile journal. Keep " + FileName + " for recovery.");
+                        throw new InvalidDataException("Invalid profile journal. Keep " + FilePath + " for recovery.");
                     Entry e = new Entry { File = fields[0], Path = fields[1], Original = Decode(fields[2]), Applied = Decode(fields[3]) };
                     Validate(e.Original, IsProtocol(e.Path));
                     Validate(e.Applied, IsProtocol(e.Path));
@@ -95,16 +96,17 @@ namespace SouthTray
                         entries.Add(id, e);
                     }
                     e.Applied = edit.Value;
+                    touched.Add(id);
                 }
             }
 
             static void Write(string[] lines)
             {
-                if (lines == null || lines.Length == 0) { File.Delete(FileName); return; }
-                string tmp = FileName + ".new";
+                if (lines == null || lines.Length == 0) { File.Delete(FilePath); return; }
+                string tmp = FilePath + ".new";
                 File.WriteAllLines(tmp, lines);
-                if (File.Exists(FileName)) File.Replace(tmp, FileName, null);
-                else File.Move(tmp, FileName);
+                if (File.Exists(FilePath)) File.Replace(tmp, FilePath, null);
+                else File.Move(tmp, FilePath);
             }
             public void Save()
             {
@@ -116,17 +118,20 @@ namespace SouthTray
             }
             public void Undo() { Write(previous); }
 
+            // After a change, with the service running again: what this change wrote or gave back is as it should be. Other
+            // entries say nothing about it - NordVPN or the user may have changed those since.
             public List<string> Verify(ICollection<string> restore, bool restoreProtocol)
             {
                 List<string> confirmed = new List<string>();
                 Dictionary<string, SettingsFile> files = new Dictionary<string, SettingsFile>();
                 foreach (Entry e in entries.Values)
                 {
+                    bool returning = IsProtocol(e.Path) ? restoreProtocol : restore.Contains(e.Path);
+                    if (!returning && !touched.Contains(e.Id)) continue;
                     SettingsFile f;
                     if (!files.TryGetValue(e.File, out f))
                         files[e.File] = f = Load(Path.Combine(SettingsDir, e.File));
                     JsonSpan span = f.Ok ? f.Get(Root + e.Path) : null;
-                    bool returning = IsProtocol(e.Path) ? restoreProtocol : restore.Contains(e.Path);
                     if (span == null || Literal(f, span) != (returning ? e.Original : e.Applied))
                         problems.Add(e.File + " " + e.Path + " could not be verified");
                     else if (returning && restoring.ContainsKey(e.Id)) confirmed.Add(e.Id);

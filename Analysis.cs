@@ -75,16 +75,16 @@ namespace SouthTray
         string finishedText = "";
         readonly Dictionary<string, Measured> procs = new Dictionary<string, Measured>();
         Dictionary<int, string> services = new Dictionary<int, string>();
-        DateTime start, lastSample, lastFolders = DateTime.MinValue;
+        DateTime start, lastSample;                     // by the clock: for the report, and against the times processes were created
         readonly System.Diagnostics.Stopwatch measurement = new System.Diagnostics.Stopwatch();
-        double sampleSeconds, firstSeconds;
+        double sampleSeconds, firstSeconds, foldersAt = -1;      // seconds of the measurement; foldersAt: the last scan (-1: none)
         int gaps, samples;
         string summary = "";
         long allCpuFirst, allCpuPrev, allCpuLast;
         double pcNow;
         readonly int cores = Environment.ProcessorCount;
         int sortColumn = 3;
-        sealed class Folder { public string Label = "", Path = ""; public bool OwnFiles, Partial; public long Size0 = -1, Size; public int Files, Changed; public DateTime Time0, Time; }
+        sealed class Folder { public string Label = "", Path = ""; public bool OwnFiles, Partial; public long Size0 = -1, Size; public int Files, Changed; public double At0, At; }
         readonly List<Folder> folders = new List<Folder>();
         // what may skew the result, and what happened during the measurement
         readonly List<string> warnings = new List<string>(), events = new List<string>();
@@ -137,7 +137,7 @@ namespace SouthTray
             {
                 try
                 {
-                    using (System.Diagnostics.Process.Start(Paths.NordExe)) { }
+                    if (!Nord.OpenForUser()) { MessageBox.Show(this, "SouthTray is working with the NordVPN app right now. Try again in a moment.", "SouthTray"); return; }
                     Event("NordVPN app started from this window");
                     Log.Write("analysis: NordVPN app started with its window");
                     Fill();
@@ -178,8 +178,8 @@ namespace SouthTray
             timer.Stop();
             generation++;
             procs.Clear(); events.Clear(); warnings.Clear(); finishedText = "";
-            foreach (Folder f in folders) { f.Size0 = -1; f.Size = 0; f.Files = 0; f.Changed = 0; f.Partial = false; }
-            start = DateTime.Now; lastSample = start; lastFolders = DateTime.MinValue;
+            foreach (Folder f in folders) { f.Size0 = -1; f.Size = 0; f.Files = 0; f.Changed = 0; f.Partial = false; f.At0 = f.At = 0; }
+            start = DateTime.Now; lastSample = start; foldersAt = -1;
             measurement.Restart();
             sampleSeconds = firstSeconds = gaps = samples = 0;
             summary = "";
@@ -311,14 +311,14 @@ namespace SouthTray
                     catch { sampling = false; }             // the window is gone
                 });
             }
-            if (!scanning && (DateTime.Now - lastFolders).TotalSeconds >= 30)
+            if (!scanning && (foldersAt < 0 || measurement.Elapsed.TotalSeconds - foldersAt >= 30))
             {
                 scanning = true;
                 List<string> paths = folders.ConvertAll(delegate(Folder f) { return f.OwnFiles ? "*" + f.Path : f.Path; });
                 System.Threading.ThreadPool.QueueUserWorkItem(delegate
                 {
                     long[][] r = null;
-                    try { r = ScanFolders(paths, since, delegate { return IsDisposed || gen != generation || !running; }); } catch { }
+                    try { r = ScanFolders(paths, since, delegate { return measurement.Elapsed.Ticks; }, delegate { return IsDisposed || gen != generation || !running; }); } catch { }
                     try { BeginInvoke((MethodInvoker)delegate { scanning = false; if (gen == generation && running && !IsDisposed && r != null) ApplyFolders(r); }); }
                     catch { scanning = false; }
                 });
@@ -329,12 +329,11 @@ namespace SouthTray
             for (int i = 0; i < folders.Count && i < r.Length; i++)
             {
                 Folder f = folders[i];
-                if (f.Size0 < 0) { f.Size0 = r[i][0]; f.Time0 = DateTime.MinValue; }
-                DateTime at = new DateTime(r[i][4]);                 // when this folder's scan ended
-                if (f.Size0 < 0 || f.Time0 == DateTime.MinValue) f.Time0 = at;
-                f.Size = r[i][0]; f.Files = (int)r[i][1]; f.Changed = (int)r[i][2]; f.Partial = r[i][3] != 0; f.Time = at;
+                double at = r[i][4] / 1e7;                           // when this folder's scan ended
+                if (f.Size0 < 0) { f.Size0 = r[i][0]; f.At0 = at; }
+                f.Size = r[i][0]; f.Files = (int)r[i][1]; f.Changed = (int)r[i][2]; f.Partial = r[i][3] != 0; f.At = at;
             }
-            lastFolders = DateTime.Now;
+            foldersAt = measurement.Elapsed.TotalSeconds;
             SetText(lblFolders, FolderText());
         }
         public void SampleNow() { Apply(Gather()); }        // for "--render-analysis"
@@ -385,14 +384,14 @@ namespace SouthTray
                 Measured m;
                 if (!procs.TryGetValue(key, out m))
                 {
-                    m = new Measured(); m.Key = key; m.Pid = s.Pid; m.Name = s.Name; m.First = s; m.Last = s; m.FirstSeen = now;
+                    m = new Measured(); m.Key = key; m.Pid = s.Pid; m.Name = s.Name; m.First = s; m.Last = s; m.FirstAt = d.Seconds;
                     if (!first && s.Create >= lastSample.ToFileTimeUtc() && s.Create <= now.ToFileTimeUtc())
                         m.First = m.Last = new ProcessSample();
                     procs[key] = m;
                     if (!first && childOf.ContainsKey(s.Pid) == false) Event(s.Name + " started");
                 }
                 m.CpuNow = interval > 0 ? Percent(s.Cpu - m.Last.Cpu, interval) : 0;
-                m.Last = s; m.LastSeen = now; m.Ended = false;
+                m.Last = s; m.LastAt = d.Seconds; m.Ended = false;
                 string svc, parentName;
                 m.Service = services.TryGetValue(s.Pid, out svc) ? svc : s.Pid == me ? "(this SouthTray)" : childOf.TryGetValue(s.Pid, out parentName) ? "(started by " + parentName + ")" : m.Service ?? "";
             }
@@ -445,12 +444,12 @@ namespace SouthTray
         }
 
         // size, number of files, files written to since "since", whether a folder could not be read (1: partial), and when
-        // the folder's scan ended (ticks) - per folder, on the worker thread; with the values the file system has now, not
+        // the folder's scan ended (elapsed ticks) - per folder, on the worker thread; with the values the file system has now, not
         // the ones of the folder listing (see FileNow)
         // A path starting with "*" is SouthTray's folder: there only its own files count - settings.txt, its log, the saved
         // reports and the openvpn folder. Junctions and other reparse points are not followed. cancelled: the window is
         // closed or the measurement stopped or started anew.
-        static long[][] ScanFolders(List<string> paths, DateTime since, Func<bool> cancelled)
+        static long[][] ScanFolders(List<string> paths, DateTime since, Func<long> elapsed, Func<bool> cancelled)
         {
             DateTime sinceUtc = since.ToUniversalTime();
             long[][] r = new long[paths.Count][];
@@ -486,7 +485,7 @@ namespace SouthTray
                     }
                     catch { partial = 1; }                          // a folder this account may not read: the result is partial
                 }
-                r[i] = new long[] { size, files, changed, partial, DateTime.Now.Ticks };
+                r[i] = new long[] { size, files, changed, partial, elapsed() };
             }
             return r;
         }
@@ -514,9 +513,12 @@ namespace SouthTray
         static string F2(double v) { return v.ToString("0.00"); }
         static string Mb(double bytes) { return (bytes / 1048576.0).ToString("0.0"); }
         static string Mb2(double bytes) { return (bytes / 1048576.0).ToString("0.00"); }
-        string Since(Measured m)
+        // Seconds of the measurement, not the clock: that can be set while it runs
+        double SeenFor(Measured m) { return (m.Ended ? m.LastAt : sampleSeconds) - m.FirstAt; }
+        string Since(Measured m) { return Span(SeenFor(m)); }
+        internal static string Span(double seconds)
         {
-            TimeSpan t = (m.Ended ? m.LastSeen : lastSample) - m.FirstSeen;
+            TimeSpan t = TimeSpan.FromSeconds(seconds);
             return t.TotalMinutes < 1 ? (int)t.TotalSeconds + " s" : t.TotalHours < 1 ? (int)t.TotalMinutes + " min" : t.TotalHours.ToString("0.0") + " h";
         }
         // the value a column sorts by
@@ -535,7 +537,7 @@ namespace SouthTray
                 case 9: return b.ReadBytes - a.ReadBytes;
                 case 10: return b.WriteBytes - a.WriteBytes;
                 case 11: return b.OtherBytes - a.OtherBytes;
-                case 12: return ((m.Ended ? m.LastSeen : lastSample) - m.FirstSeen).TotalSeconds;
+                case 12: return SeenFor(m);
                 default: return 0;
             }
         }
@@ -591,6 +593,8 @@ namespace SouthTray
             if (events.Count > 0) b.Append("During the measurement: ").Append(string.Join(";  ", events.ToArray()));
             return b.ToString().TrimEnd('\n');
         }
+        // "" for less than a minute: no rate yet
+        internal static string PerHour(long grown, double seconds) { return seconds < 60 ? "" : " (" + (grown >= 0 ? "+" : "") + Mb2(grown / (seconds / 3600)) + " MB / h)"; }
         string FolderText()
         {
             StringBuilder b = new StringBuilder();
@@ -599,10 +603,9 @@ namespace SouthTray
                 if (f.Size0 < 0) continue;
                 long grown = f.Size - f.Size0;
                 // per hour over the time between the first and the last scan of this folder (not the processes' sampling time)
-                double h = (f.Time - f.Time0).TotalHours;
                 b.Append(f.Label).Append(": ").Append(Mb(f.Size)).Append(" MB in ").Append(f.Files).Append(" files;  ")
                  .Append(grown >= 0 ? "+" : "").Append(Mb2(grown)).Append(" MB since the start")
-                 .Append(h >= 1 / 60.0 ? " (" + (grown >= 0 ? "+" : "") + Mb2(grown / h) + " MB / h)" : "").Append(", ")
+                 .Append(PerHour(grown, f.At - f.At0)).Append(", ")
                  .Append(f.Changed).Append(" files written to").Append(f.Partial ? " (partial: some folders could not be read)" : "").Append(".   ").Append(f.Path).Append('\n');
             }
             return b.ToString().TrimEnd('\n');
@@ -610,6 +613,25 @@ namespace SouthTray
 
         // a label's text only when it changed: no needless redrawing
         static void SetText(Control c, string text) { if (c.Text != text) c.Text = text; }
+
+        // One bold font for the totals row, made again only when the table's own font is another one
+        Font totalsFont, totalsBase;
+        Font TotalsFont()
+        {
+            if (totalsFont == null || !lv.Font.Equals(totalsBase))
+            {
+                Font old = totalsFont;
+                totalsBase = lv.Font; totalsFont = new Font(lv.Font, FontStyle.Bold);
+                foreach (ListViewItem it in lv.Items) if (old != null && ReferenceEquals(it.Font, old)) it.Font = totalsFont;
+                if (old != null) old.Dispose();
+            }
+            return totalsFont;
+        }
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (disposing && totalsFont != null) { totalsFont.Dispose(); totalsFont = null; }
+        }
 
         // The table is updated in place: only cells whose value changed are written, and the list is double-buffered.
         // It is rebuilt only when processes appear or go, or their order changes.
@@ -631,7 +653,7 @@ namespace SouthTray
                 lv.BeginUpdate();
                 lv.Items.Clear();
                 foreach (Measured m in sorted) { ListViewItem it = new ListViewItem(Row(m)); it.Tag = m.Key; lv.Items.Add(it); }
-                ListViewItem tot = new ListViewItem(Totals()); tot.Font = new Font(lv.Font, FontStyle.Bold); tot.Tag = "";
+                ListViewItem tot = new ListViewItem(Totals()); tot.Font = TotalsFont(); tot.Tag = "";
                 lv.Items.Add(tot);
             }
             for (int i = 0; i < sorted.Count; i++) Update(lv.Items[i], Row(sorted[i]), sorted[i]);

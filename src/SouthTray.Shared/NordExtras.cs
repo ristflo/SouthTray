@@ -30,8 +30,6 @@ namespace SouthTray
     static partial class NordExtras
     {
         public const string TpService = "nordsec-threatprotection-service", Updater = "NordUpdaterService";
-        public static readonly string[] TpProcesses = { "nordsec-threatprotection-service", "nordsec-threatprotection-service-app" };
-        public const string UpdaterProcess = "NordUpdateService";
 #if OFFLINE_TESTS
         public static readonly string SettingsDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "profiles");
 #else
@@ -47,37 +45,45 @@ namespace SouthTray
             return ((which & Extra.ThreatProtection) != 0 && ThreatKey.IsMatch(key)) || ((which & Extra.DarkWebMonitor) != 0 && DarkWebKey.IsMatch(key));
         }
 
-        // what the tray asks the task for: "tp=0,dwm=0,upd=1,ana=0,vp=a,id=0123abcd" (0: keep it off, 1: it may run; vp: the
-        // protocol of the NordVPN app, see Protocols; id: the request, see RequestId)
-        // protocol: null leaves NordVPN's protocol alone and sends no "vp=" - which helpers from before the protocol
-        // choice do not understand, so SouthTray sends it only when the protocol is to change. id: only to a helper of
-        // level 4 (null: none).
-        public static string Wishes(Extra off, string protocol, string id, bool allowSettings = true)
+        // what the tray asks the task for: "tp=0,dwm=0,upd=1,ana=0,skip=dwm,vp=a,id=0123abcd" (0: keep it off, 1: it may run;
+        // skip: an extra that is to stay off, but whose switches in NordVPN's settings are left as they are this time - the
+        // NordVPN app switched them on again; vp: the protocol of the NordVPN app, see Protocols; id: the request, see
+        // RequestId). Protocol null leaves NordVPN's protocol alone and sends no "vp=".
+        public sealed class Wish
         {
-            return "tp=" + ((off & Extra.ThreatProtection) != 0 ? "0" : "1") + ",dwm=" + ((off & Extra.DarkWebMonitor) != 0 ? "0" : "1") +
-                   ",upd=" + ((off & Extra.Updater) != 0 ? "0" : "1") + ",ana=" + ((off & Extra.Analytics) != 0 ? "0" : "1") + (protocol != null ? ",vp=" + ProtocolCode(protocol) : "") +
-                   (allowSettings ? "" : ",settings=0") + (RequestId.Valid(id) ? ",id=" + id : "");
-        }
-        public static bool ParseWishes(string text, out Extra off, out Extra on, out string protocol, out string id)
-        {
-            bool allowSettings;
-            return ParseWishes(text, out off, out on, out protocol, out id, out allowSettings);
-        }
-        public static bool ParseWishes(string text, out Extra off, out Extra on, out string protocol, out string id, out bool allowSettings)
-        {
-            off = Extra.None; on = Extra.None; protocol = null; id = null;          // no "vp=": leave the protocol alone
-            allowSettings = true;
-            if (text == null || !Regex.IsMatch(text, "^(tp|dwm|upd|ana)=[01](,(tp|dwm|upd|ana)=[01]){0,3}(,vp=(a|nl|ou|ot))?(,settings=0)?(,id=[0-9a-f]{8})?$")) return false;
-            foreach (string part in text.Split(','))
+            public Extra Off, On, Skip;
+            public string Protocol, Id;
+            public bool AllowSettings = true;
+            // null: not understood. The whole text must match: nothing before, nothing after it, no line break
+            public static Wish Parse(string text)
             {
-                if (part == "settings=0") { allowSettings = false; continue; }
-                if (part.StartsWith("vp=")) { protocol = ProtocolFromCode(part.Substring(3)); continue; }
-                if (part.StartsWith("id=")) { id = part.Substring(3); continue; }
-                Extra e = part.StartsWith("tp") ? Extra.ThreatProtection : part.StartsWith("dwm") ? Extra.DarkWebMonitor : part.StartsWith("upd") ? Extra.Updater : Extra.Analytics;
-                if (((off | on) & e) != 0) return false;
-                if (part.EndsWith("0")) off |= e; else on |= e;
+                Wish w = new Wish();
+                if (text == null || !Regex.IsMatch(text, @"\A(tp|dwm|upd|ana)=[01](,(tp|dwm|upd|ana)=[01]){0,3}(,skip=(tp|dwm|tp\+dwm))?(,vp=(a|nl|ou|ot))?(,settings=0)?(,id=[0-9a-f]{8})?\z")) return null;
+                foreach (string part in text.Split(','))
+                {
+                    string[] p = part.Split('=');
+                    if (p[0] == "settings") w.AllowSettings = false;
+                    else if (p[0] == "vp") w.Protocol = ProtocolFromCode(p[1]);
+                    else if (p[0] == "id") w.Id = p[1];
+                    else if (p[0] == "skip") foreach (string s in p[1].Split('+')) w.Skip |= s == "tp" ? Extra.ThreatProtection : Extra.DarkWebMonitor;
+                    else
+                    {
+                        Extra e = p[0] == "tp" ? Extra.ThreatProtection : p[0] == "dwm" ? Extra.DarkWebMonitor : p[0] == "upd" ? Extra.Updater : Extra.Analytics;
+                        if (((w.Off | w.On) & e) != 0) return null;
+                        if (p[1] == "0") w.Off |= e; else w.On |= e;
+                    }
+                }
+                // only what is to stay off can be left out; and without the settings there is no protocol to change
+                return (w.Skip & ~w.Off) != 0 || (!w.AllowSettings && w.Protocol != null) ? null : w;
             }
-            return allowSettings || protocol == null;
+        }
+        public static string Wishes(Extra off, string protocol, string id, bool allowSettings = true, Extra skip = Extra.None)
+        {
+            skip &= off & (Extra.ThreatProtection | Extra.DarkWebMonitor);
+            return "tp=" + ((off & Extra.ThreatProtection) != 0 ? "0" : "1") + ",dwm=" + ((off & Extra.DarkWebMonitor) != 0 ? "0" : "1") +
+                   ",upd=" + ((off & Extra.Updater) != 0 ? "0" : "1") + ",ana=" + ((off & Extra.Analytics) != 0 ? "0" : "1") +
+                   (skip == Extra.None ? "" : ",skip=" + (skip == Extra.ThreatProtection ? "tp" : skip == Extra.DarkWebMonitor ? "dwm" : "tp+dwm")) +
+                   (protocol != null ? ",vp=" + ProtocolCode(protocol) : "") + (allowSettings ? "" : ",settings=0") + (RequestId.Valid(id) ? ",id=" + id : "");
         }
         public static string Names(Extra e)
         {
@@ -129,7 +135,8 @@ namespace SouthTray
                 }
                 JsonSpan root = f.Get("SettingsDto"), version = f.Get(Root + "LastRunAppVersion");
                 if (root == null || root.Kind != 'o') f.Problem = "no \"SettingsDto\" object (a layout SouthTray does not know)";
-                else if (version != null && version.Kind == 's' && version.Text.Length > 0 && !version.Text.StartsWith("8.")) f.Problem = "written by NordVPN " + version.Text + " (SouthTray knows the layout of 8.x)";
+                else if (version != null && f.Text.Substring(version.Start, version.Length) != "null" && (version.Kind != 's' || version.Text.Length > 0 && !version.Text.StartsWith("8.", StringComparison.Ordinal)))
+                    f.Problem = "written by NordVPN " + f.Text.Substring(version.Start, Math.Min(version.Length, 40)) + " (SouthTray knows the layout of 8.x)";
             }
             catch (Exception ex) { f.Problem = "not readable: " + ex.Message; }
             return f;
@@ -224,9 +231,25 @@ namespace SouthTray
             }
             return found;
         }
+        // every settings file has the protocol where SouthTray expects it. When not, a chosen protocol cannot be applied -
+        // which is something else than "already as chosen"
+        public static bool ProtocolKnown
+        {
+            get
+            {
+                string[] files = SettingsFiles(false);
+                foreach (string file in files)
+                {
+                    SettingsFile f = Load(file);
+                    JsonSpan s = f.Ok ? f.Get(Root + "ConnectionProtocol") : null;
+                    if (s == null || s.Kind != 's' || s.Text.Length == 0) return false;
+                }
+                return files.Length > 0;
+            }
+        }
         public static bool ProtocolPending(string wanted)
         {
-            if (wanted != "auto") return ConnectionProtocol.Length > 0 && !ProtocolIs(wanted);
+            if (wanted != "auto") return ProtocolKnown && !ProtocolIs(wanted);
             try { return new ProfileJournal().HasProtocol || State().ContainsKey(ProtocolKey); }
             catch { return true; } // the helper reports an unreadable journal before editing
         }
@@ -236,22 +259,28 @@ namespace SouthTray
         // checked first (an unknown layout or an unreadable file: nothing is changed), the new texts are checked again,
         // the files from before are saved to ResetPaths.SettingsBackup, and only then are the files replaced, one after
         // another; if one replacement fails, the files already replaced get their old bytes back. Only the values change;
-        // every other byte of each file stays as it was. Returns the number of values changed; originals: the bytes
-        // from before of each file that changed (for an undo).
-        public static int Edit(ICollection<string> toFalse, ICollection<string> toTrue, string protocol, ProfileJournal journal, out Dictionary<string, byte[]> originals)
+        // every other byte of each file stays as it was. Returns the number of values changed; originals and after: the
+        // bytes from before and the new ones of each file that changed (for an undo, see Restore).
+        public static int Edit(ICollection<string> toFalse, ICollection<string> toTrue, string protocol, ProfileJournal journal, out Dictionary<string, byte[]> originals, out Dictionary<string, byte[]> after)
         {
             originals = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+            after = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
             string[] files = SettingsFiles(true);
             if (files.Length == 0) throw new Exception("no settings file in " + SettingsDir);
             string conn = protocol == null || protocol == "auto" ? null : ConnectionValue(protocol), vpn = protocol == null ? null : VpnValue(protocol);
-            Dictionary<string, byte[]> after = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
             int changed = 0;
             foreach (string file in files)
             {
                 SettingsFile f = Load(file);
                 if (!f.Ok) throw new Exception(System.IO.Path.GetFileName(file) + ": " + f.Problem + " - nothing changed");
                 List<KeyValuePair<JsonSpan, string>> edits = new List<KeyValuePair<JsonSpan, string>>();
-                foreach (string key in toFalse) { JsonSpan s = f.Get(Root + key); if (s != null && s.Kind == 'b' && s.Text != "false") edits.Add(new KeyValuePair<JsonSpan, string>(s, "false")); }
+                foreach (string key in toFalse)
+                {
+                    JsonSpan s = f.Get(Root + key);
+                    if (s != null && s.Kind != 'b') throw new Exception(System.IO.Path.GetFileName(file) + ": " + key + " is not a switch - nothing changed");
+                    if (s != null && s.Text != "false") edits.Add(new KeyValuePair<JsonSpan, string>(s, "false"));
+                }
+                if (conn != null && f.Get(Root + "ConnectionProtocol") == null) throw new Exception(System.IO.Path.GetFileName(file) + ": no ConnectionProtocol - nothing changed");
                 if (conn != null) Want(f, Root + "ConnectionProtocol", conn, edits);
                 if (vpn != null) { Want(f, Root + "VpnProtocol", vpn, edits); Want(f, Root + "ConnectionQuery/Protocol", vpn, edits); }
                 journal.Plan(f, toTrue, protocol == "auto", edits);
@@ -277,40 +306,81 @@ namespace SouthTray
                 changed += edits.Count;
             }
             if (after.Count == 0) return 0;
-            // the files from before, kept where only administrators can write (the last change's only)
-            Directory.CreateDirectory(ResetPaths.SettingsBackup);
+            // the files from before, kept where only administrators can read them (the last change's only)
+            HelperFolder.CreatePrivate(ResetPaths.SettingsBackup);
             foreach (KeyValuePair<string, byte[]> kv in originals) File.WriteAllBytes(System.IO.Path.Combine(ResetPaths.SettingsBackup, System.IO.Path.GetFileName(kv.Key)), kv.Value);
-            foreach (KeyValuePair<string, byte[]> kv in after) File.WriteAllBytes(kv.Key + ".southtray", kv.Value);
-            List<string> replaced = new List<string>();
             try
             {
+                foreach (KeyValuePair<string, byte[]> kv in after) File.WriteAllBytes(kv.Key + ".southtray", kv.Value);
                 journal.Save();
-                foreach (KeyValuePair<string, byte[]> kv in after) { File.Replace(kv.Key + ".southtray", kv.Key, null, true); replaced.Add(kv.Key); }
+                foreach (KeyValuePair<string, byte[]> kv in after)
+                {
+                    if (!Same(File.ReadAllBytes(kv.Key), originals[kv.Key])) throw new IOException(System.IO.Path.GetFileName(kv.Key) + " changed meanwhile");
+                    ReplaceFile(kv.Key + ".southtray", kv.Key);
+                }
             }
             catch (Exception ex)
             {
-                string undo = "";
-                foreach (string file in replaced) { try { File.WriteAllBytes(file, originals[file]); } catch (Exception uex) { undo += " " + System.IO.Path.GetFileName(file) + " NOT put back: " + uex.Message + ";"; } }
+                List<string> undo = Restore(originals, after);
                 foreach (string file in after.Keys) { try { File.Delete(file + ".southtray"); } catch { } }
-                if (undo.Length == 0) journal.Undo();
-                throw new Exception("writing NordVPN's settings failed (" + ex.Message + "); the files from before are back" + (undo.Length > 0 ? " except:" + undo + " a copy is in " + ResetPaths.SettingsBackup : ""));
+                string kept = "";
+                if (undo.Count > 0) kept = KeepBackup();
+                else try { journal.Undo(); } catch (Exception jex) { undo.Add("the record of changes: " + jex.Message); }
+                throw new Exception("writing NordVPN's settings failed (" + ex.Message + "); " + (undo.Count == 0 ? "the files from before are back" : "NOT put back: " + string.Join("; ", undo.ToArray()) + (kept.Length > 0 ? " - a copy is in " + kept : "")));
             }
             return changed;
         }
         static void Want(SettingsFile f, string path, string value, List<KeyValuePair<JsonSpan, string>> edits)
         {
             JsonSpan s = f.Get(path);
-            if (s != null && s.Kind == 's' && s.Text != value) edits.Add(new KeyValuePair<JsonSpan, string>(s, "\"" + value + "\""));
+            if (s != null && s.Kind != 's') throw new Exception(System.IO.Path.GetFileName(f.Path) + ": " + path.Substring(Root.Length) + " is not a text - nothing changed");
+            if (s != null && s.Text != value) edits.Add(new KeyValuePair<JsonSpan, string>(s, "\"" + value + "\""));
         }
-        // the bytes from before back (administrator rights, nordvpn-service stopped)
-        public static void Restore(Dictionary<string, byte[]> originals)
+#if OFFLINE_TESTS
+        internal static Func<string, bool> FailReplace;             // a test: replacing this file fails
+#endif
+        static void ReplaceFile(string from, string to)
         {
+#if OFFLINE_TESTS
+            if (FailReplace != null && FailReplace(to)) throw new IOException("injected failure");
+#endif
+            File.Replace(from, to, null, true);
+        }
+        static bool Same(byte[] a, byte[] b)
+        {
+            if (a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+            return true;
+        }
+        // The bytes from before back (administrator rights, nordvpn-service stopped), each file on its own: one that fails does
+        // not keep the others. Only over what SouthTray wrote; what someone else wrote meanwhile stays. Each is read again.
+        // Returns the files that are not as before, and why; empty: all are.
+        public static List<string> Restore(Dictionary<string, byte[]> originals, Dictionary<string, byte[]> after)
+        {
+            List<string> failed = new List<string>();
             foreach (KeyValuePair<string, byte[]> kv in originals)
             {
-                string tmp = kv.Key + ".southtray";
-                File.WriteAllBytes(tmp, kv.Value);
-                File.Replace(tmp, kv.Key, null);
+                string name = System.IO.Path.GetFileName(kv.Key), tmp = kv.Key + ".southtray";
+                try
+                {
+                    byte[] now = File.ReadAllBytes(kv.Key);
+                    if (Same(now, kv.Value)) continue;
+                    if (!Same(now, after[kv.Key])) { failed.Add(name + " was changed by another program meanwhile"); continue; }
+                    File.WriteAllBytes(tmp, kv.Value);
+                    ReplaceFile(tmp, kv.Key);
+                    if (!Same(File.ReadAllBytes(kv.Key), kv.Value)) failed.Add(name + " could not be verified");
+                }
+                catch (Exception ex) { failed.Add(name + ": " + ex.Message); }
             }
+            return failed;
+        }
+        // the files from before are still needed: under a name of their own, so that the next change does not replace them.
+        // Returns where they are
+        public static string KeepBackup()
+        {
+            string kept = ResetPaths.SettingsBackup + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture);
+            try { Directory.Move(ResetPaths.SettingsBackup, kept); return kept; }
+            catch { return ResetPaths.SettingsBackup; }
         }
         // what is not as asked after a change, with the service running again: switches, the protocol, unreadable files
         public static List<string> NotAsWanted(ICollection<string> toFalse, ICollection<string> toTrue, string protocol)
@@ -331,7 +401,21 @@ namespace SouthTray
         // "protocol=1": SouthTray changed the protocol, "protocolbefore=<n>": the protocol before (index into Protocols);
         // "switch.<name>=1": a switch SouthTray set to false that was true.
         // A service someone else disabled (Threat Protection, say) stays.
+        // A record under the old name (up to 1.10) is read while there is no new one. Both at once: each may hold something the
+        // other does not, so nothing is read, changed or removed until someone has looked at them.
         public static string StateFile { get { return Path.Combine(ResetPaths.Dir, "southtray-extras.txt"); } }
+        // whether a file is there; throws when that cannot be told
+        internal static bool Present(string file)
+        {
+            try { File.GetAttributes(file); return true; }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+        }
+        public static void OneRecordOnly()
+        {
+            if (Present(StateFile) && Present(OldNames.StateFile))
+                throw new InvalidDataException("Two records of what was changed in NordVPN exist: " + StateFile + " and " + OldNames.StateFile + ". Compare them, put what is missing into the first one, and move the second one away. Until then both stay and nothing is changed.");
+        }
         public const string ConsentKey = "consent", SwitchPrefix = "switch.";
         public static Dictionary<string, int> State(bool strict = false)
         {
@@ -339,6 +423,7 @@ namespace SouthTray
             try
             {
                 string[] lines;
+                OneRecordOnly();
                 try { lines = File.ReadAllLines(StateFile); }
                 catch (FileNotFoundException)
                 {

@@ -53,30 +53,35 @@ namespace SouthTray
             // TLS: the system's defaults (TLS 1.2 and 1.3), because the exe declares .NET 4.8 (TargetFramework in Shared.cs).
             // High DPI: declared in SouthTray.manifest.
 
-            //   --uninstall              undo everything this exe set up on this PC (asks for administrator rights if needed)
+            //   --uninstall              undo what this exe set up on this PC (asks for administrator rights if needed). The tasks
+            //                            and their helper stay while another copy or account may use them; --uninstall --all: not
             // What needs administrator rights is done by SouthTray-admin.exe (see ResetSetup).
-            if (args.Length > 0 && args[0] == "--uninstall" && args.Length != 1) return 2;
+            bool all = args.Length == 2 && args[1] == "--all";
+            if (args.Length > 0 && args[0] == "--uninstall" && args.Length != 1 && !all) return 2;
             if (args.Length > 0 && args[0] == "--do" && (args.Length != 2 || !CommandLine.Valid(args[1]))) return 2;
             if (args.Length > 0 && args[0] == "--dump" && args.Length != 2 && !(args.Length == 3 && args[2] == "--full")) return 2;
-            if (args.Length == 1 && args[0] == "--uninstall") { Application.EnableVisualStyles(); return ResetSetup.Uninstall(); }
+            if (args.Length > 0 && args[0] == "--uninstall") { Application.EnableVisualStyles(); return ResetSetup.Uninstall(all); }
 
             Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
 
             // Without the tray icon:  --dump <file>   what the tool sees
             //                         (to share: device names and addresses, user and PC names left out; --dump <file> --full keeps them)
         //                         --do connect[:group:<country>|:quick] | disconnect | mesh:on | mesh:off | reset   one operation
+            //                         --do give-back   what AppStart changed; for the install scripts, when they remove SouthTray
             //                         (and ovpn-connect, ovpn-disconnect, ovpn-bypass:<list>, ovpn-only:<list>, ovpn-config: see Do)
             // Only in a test build (Build-SouthTrayPortable.ps1 -TestHooks):
             //                         --render <file.png>   picture of the window and the icons
             //                         --idle-test           the window's closing by itself
+            //                         --notice-test <folder>  the warnings with made-up states, and pictures of them
             //                         --do cancel-test | start-app | ovpn-authtest
             TakeOver.Settings();
             if (args.Length >= 2 && args[0] == "--dump") return Dump(args[1], args.Length >= 3 && args[2] == "--full");
             if (args.Length > 0 && args[0] == "--do") return args.Length == 2 ? Do(args[1]) : 2;
-            if (args.Length > 0 && (args[0] == "--dump" || args[0] == "--uninstall")) return 2;
+            if (args.Length > 0 && args[0] == "--dump") return 2;
 #if TESTHOOKS
             if (args.Length >= 2 && args[0] == "--render") { using (Tray t = new Tray()) t.RenderPanel(args[1]); return 0; }
             if (args.Length >= 1 && args[0] == "--idle-test") { using (Tray t = new Tray()) t.IdleTest(); return 0; }
+            if (args.Length == 2 && args[0] == "--notice-test") { using (Tray t = new Tray()) { string wrong = t.NoticeTest(args[1]); File.WriteAllText(Path.Combine(args[1], "notices.txt"), wrong.Length == 0 ? "ok" : wrong); return wrong.Length == 0 ? 0 : 1; } }
             if (args.Length >= 3 && args[0] == "--render-analysis") { AnalysisForm.RenderTest(args[1], int.Parse(args[2]), Paths.DataDirectory); return 0; }
 #endif
 
@@ -122,13 +127,23 @@ namespace SouthTray
                 if (!owned) { Log.Write("--do " + what + ": waiting for the tray to finish what it is doing"); owned = Nord.TakeAppControl(10 * 60000); }
                 if (!owned) throw new Exception("another SouthTray action has been running for 10 minutes");
                 string[] p = what.Split(':');
-                if (p[0] == "ovpn-bypass" || p[0] == "ovpn-only")
+                if (p[0] == "give-back")
+                {
+                    List<string> done = new List<string>();
+                    AppStart.TakeOverFromLog();
+                    bool complete = AppStart.GiveBackAll(done);
+                    foreach (string text in done) Log.Write("--do give-back: " + text);
+                    return complete ? 0 : 1;
+                }
+                // the tray holds the management connection of a running openvpn, and the route list
+                bool routes = p[0] == "ovpn-bypass" || p[0] == "ovpn-only";
+                if (routes || ((p[0] == "connect" || p[0] == "ovpn-connect" || p[0] == "ovpn-disconnect") && OpenVpn.SavedSessionStatus() != "ended"))
                 {
                     Mutex trayInstance;
                     if (Mutex.TryOpenExisting(OldNames.InstanceLock, out trayInstance))
                     {
                         trayInstance.Dispose();
-                        throw new InvalidOperationException("Exit the tray before changing the OpenVPN route list from the CLI.");
+                        throw new InvalidOperationException("Exit the tray before changing the OpenVPN " + (routes ? "route list" : "connection") + " from the CLI.");
                     }
                 }
                 ops.Preferences = Settings.Load();
@@ -140,7 +155,8 @@ namespace SouthTray
                     ops.Preferences.Client = p[0] == "connect" ? "nordvpn" : "openvpn";
                     ops.ConnectAny(t);
                 }
-                else if (p[0] == "disconnect") { ops.Disconnect(); ops.Preferences.RestoreOnStartup = false; ops.Preferences.Save(); }
+                // the choice is taken back first: nothing may connect again while (or because) this disconnects
+                else if (p[0] == "disconnect") { ops.ForgetConnection(); ops.Disconnect(); }
                 else if (p[0] == "mesh" && p.Length == 2 && (p[1] == "on" || p[1] == "off")) ops.Meshnet(p[1] == "on");
                 else if (p[0] == "reset") { bool back = ops.RecoverNetwork("Reset requested."); Log.Write("  " + ops.Result + (back ? ConnectionCoordinator.VpnNow(Tray.ReadState()) : "")); return back ? 0 : 1; }
 #if TESTHOOKS
@@ -148,7 +164,7 @@ namespace SouthTray
                 else if (p[0] == "start-app") ops.StartAppOnly();
                 else if (p[0] == "ovpn-authtest") ops.OpenVpnAuthTest();
 #endif
-                else if (p[0] == "ovpn-disconnect") { OpenVpn.Attach(ops.Preferences); ops.DisconnectOpenVpn(); ops.Preferences.RestoreOnStartup = false; ops.Preferences.Save(); }
+                else if (p[0] == "ovpn-disconnect") { OpenVpn.Attach(ops.Preferences); ops.ForgetConnection(); ops.DisconnectOpenVpn(); }
                 else if (p[0] == "ovpn-bypass" || p[0] == "ovpn-only")
                 {   // ovpn-bypass:<name>,<name> (or "none"): everything through the tunnel except these entries of
                     // bypass-networks.txt; ovpn-only:<name>,<name>: only these entries (names as in the window, case does
@@ -170,7 +186,7 @@ namespace SouthTray
                     Target t = p.Length == 1 ? ops.Preferences.Last : p[1] == "quick" ? new Target() : Target.Parse(string.Join("|", p, 1, p.Length - 1));
                     ops.Preferences.RequireRoutes();
                     List<OpenVpnServer> s = OpenVpn.Recommend(t, 1, ops.Preferences.OpenVpnTcp);
-                    Log.Write("--do ovpn-config: " + OpenVpn.WriteConfig(s[0], ops.Preferences, true) + " for " + s[0].Name);
+                    Log.Write("--do ovpn-config: " + OpenVpn.WritePreview(s[0], ops.Preferences) + " for " + s[0].Name);
                 }
                 else { Log.Write("--do: not understood: " + what); return 2; }
                 if (ops.Result.Length > 0) Log.Write("--do " + what + ": " + ops.Result);
@@ -211,6 +227,7 @@ namespace SouthTray
                 sb.AppendLine("traffic passes   : " + Nord.Probe() + ";  local network answers: " + Nord.LocalNetworkUp());
                 if (full) sb.AppendLine("reset task       : " + ResetTask.Kind + (resetReady ? ", ready" : ", NOT ready") + (resetOutdated.Length > 0 ? "; " + resetOutdated : "") + (resetProblem.Length > 0 ? "; " + resetProblem : "") + ";  helper " + ResetSetup.HelperText());
                 else sb.AppendLine("Reset task ready: " + resetReady);
+                sb.AppendLine("block if interrupted: " + (ops.Preferences.BlockInterrupted ? "yes" : "no") + ";  task " + (BlockTask.Usable(BlockTask.Info) ? "ready" : "not set up (or older)"));
                 string tpState, updState;
                 NordExtras.ServiceOn(NordExtras.TpService, out tpState); NordExtras.ServiceOn(NordExtras.Updater, out updState);
                 List<string> extrasOn = NordExtras.SwitchesOn(Extra.All);
